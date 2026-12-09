@@ -66,6 +66,10 @@
   .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 999px; background: #fafafa; transition: transform .22s cubic-bezier(.2,.8,.2,1); box-shadow: 0 1px 3px rgba(0,0,0,.4); }
   .switch.on { background: #10b981; }
   .switch.on::after { transform: translateX(18px); }
+  .switch.sm { width: 38px; height: 22px; }
+  .switch.sm::after { width: 16px; height: 16px; }
+  .switch.sm.on::after { transform: translateX(16px); }
+  .switch:disabled { opacity: .35; }
 </style>
 </head>
 <body class="bg-zinc-950 text-zinc-100 antialiased">
@@ -224,7 +228,7 @@ function defaultState() {
   return {
     version: 1,
     settings: { currency: '$', decimals: 0, defaultRate: 0 },
-    months: {},      // 'YYYY-MM': { workDays:{d:'full'|'half'|{amount,note?}}, rate, deduction:{type,value}, initialBalance }
+    months: {},      // 'YYYY-MM': { workDays:{d:'full'|'half'|{amount,note?}}, rate, deduction:{type,value}, initialBalance, paid }
     cards: [],       // {id,name,color,limit,cutDay,dueDay}
     transactions: [],// {id,type,amount,description,category,date,method,installments,fixedId,createdAt}
     cardPaid: {},    // 'YYYY-MM': { cardId: true }
@@ -292,6 +296,7 @@ function sanitize(o) {
       if (m.rate !== undefined && m.rate !== null && Number.isFinite(Number(m.rate))) out.rate = Math.max(0, Number(m.rate));
       if (m.deduction && typeof m.deduction === 'object') out.deduction = { type: m.deduction.type === 'fixed' ? 'fixed' : 'percent', value: Math.max(0, num(m.deduction.value)) };
       if (m.initialBalance !== undefined && m.initialBalance !== null) out.initialBalance = num(m.initialBalance);
+      if (m.paid === true) out.paid = true;   // honorarios de lo trabajado en este mes ya cobrados
       d.months[k] = out;
     }
   }
@@ -459,7 +464,9 @@ function allEntries() {
 }
 
 function monthCalc(ym, excludeId) {
-  const prevWork = workCalc(ymAdd(ym, -1));
+  const prevYm = ymAdd(ym, -1);
+  const prevWork = workCalc(prevYm);
+  const prevPaid = !!mget(prevYm).paid;
   const work = workCalc(ym);
   const initial = roundM(num(mget(ym).initialBalance));
   const txs = txOfMonth(ym).filter(t => t.id !== excludeId);
@@ -497,7 +504,9 @@ function monthCalc(ym, excludeId) {
   const reservedPending = roundM(
     sum(allEntries().filter(e => e.tx.id !== excludeId && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, e.card.id)), e => e.amount)
     + sum(state.cards, c => savedPendingFor(c.id)));
-  const honor = prevWork.net;
+  const honorExpected = prevWork.net;                  // lo que me deben pagar en ym por lo trabajado en prevYm
+  const honor = prevPaid ? honorExpected : 0;          // solo suma si ya marqué que me pagaron
+  const honorPending = prevPaid ? 0 : honorExpected;
   const disp = roundM(honor + initial + extra);
   const spent = roundM(cash + reservedNow + committedUncovered);
   const free = roundM(disp - spent);
@@ -507,7 +516,7 @@ function monthCalc(ym, excludeId) {
   if (ym === tym) daysLeft = dim(ym) - Number(t.slice(8)) + 1;
   else if (ym > tym) daysLeft = dim(ym);
   const daily = daysLeft > 0 && free > 0 ? free / daysLeft : 0;
-  return { ym, prevWork, work, honor, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
+  return { ym, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
 }
 
 function cardMonthInfo(card, ym) {
@@ -594,6 +603,7 @@ function viewResumen() {
         <div class="bar-fill h-full rounded-full ${barCls}" style="width:0%" data-w="${pctBar}"></div>
       </div>
       <div class="mt-3 flex items-center gap-2 text-sm"><span class="text-base text-zinc-500"><i data-lucide="calendar-clock"></i></span>${daily}</div>
+      ${c.honorPending > 0 ? `<div class="mt-2 flex items-center gap-2 text-xs text-amber-300/90"><span class="text-sm"><i data-lucide="hourglass"></i></span>Honorarios por cobrar: <b class="num">${fmt(c.honorPending)}</b> (aún no incluidos)</div>` : ''}
     </div>
   </section>`;
 
@@ -604,7 +614,7 @@ function viewResumen() {
       ${sub ? `<div class="mt-0.5 text-[11px] text-zinc-500">${sub}</div>` : ''}
     </div>`;
   const tiles = `<div class="grid grid-cols-2 gap-3">
-    ${tile('Disponible del mes', fmt(c.disp), 'text-emerald-400', 'wallet', 'Honorarios + extras')}
+    ${tile('Disponible del mes', fmt(c.disp), 'text-emerald-400', 'wallet', c.honorPending > 0 ? `<span class="text-amber-300/90">Por cobrar: ${fmt(c.honorPending)} (pendiente)</span>` : 'Honorarios + extras')}
     ${tile('Gastos efectivo/débito', fmt(c.cash), 'text-rose-400', 'banknote', `${c.cashTx.length} movimiento${c.cashTx.length === 1 ? '' : 's'}`)}
     ${tile('Tarjetas este mes', fmt(c.reservedNow + c.committedUncovered), 'text-violet-400', 'credit-card', `Apartado ${fmt(c.reservedNow)} · cuotas ${fmt(c.committedUncovered)}`)}
     ${tile('Ingresos extra', fmt(c.extra), 'text-sky-400', 'trending-up', 'Registrados este mes')}
@@ -633,7 +643,22 @@ function viewResumen() {
   const breakdown = section(`
     ${sectionTitle('Desglose del mes')}
     <div class="divide-y divide-zinc-800/70">
-      ${row('+', 'Honorarios cobrados', `Trabajo de ${prevLbl} (mes vencido)`, fmt(c.honor), 'text-emerald-400')}
+      <div class="flex items-center justify-between gap-3 py-2">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 text-sm text-zinc-200"><span class="w-3 text-center font-mono text-zinc-500">+</span>Honorarios cobrados</div>
+          <div class="ml-5 text-[11px] text-zinc-500">Trabajo de ${prevLbl} (mes vencido)</div>
+          ${!c.prevPaid && c.honorExpected > 0 ? `<div class="ml-5 text-[11px] text-amber-300/90">Por cobrar: <span class="num">${fmt(c.honorExpected)}</span> · no suma al disponible todavía</div>` : ''}
+          <div class="ml-5 mt-1.5 flex items-center gap-2">
+            <button data-act="toggleHonorPaid" data-ym="${c.prevYm}" class="switch sm ${c.prevPaid ? 'on' : ''}" role="switch" aria-checked="${c.prevPaid}" aria-label="Honorarios de ${prevLbl} pagados" ${c.honorExpected <= 0 && !c.prevPaid ? 'disabled' : ''}></button>
+            <span class="text-[11px] font-medium ${c.prevPaid ? 'text-emerald-400' : 'text-amber-300'}">${c.prevPaid ? 'Pagado' : 'Pendiente'}</span>
+          </div>
+        </div>
+        <div class="shrink-0 text-right">
+          ${c.prevPaid
+            ? `<div class="num text-sm font-medium text-emerald-400">${fmt(c.honor)}</div>`
+            : `<div class="num text-sm font-medium text-zinc-500">${fmt(0)}</div>${c.honorExpected > 0 ? `<div class="num text-[11px] text-amber-300/70 line-through">${fmt(c.honorExpected)}</div>` : ''}`}
+        </div>
+      </div>
       ${row('+', 'Saldo inicial manual', 'Útil en tu primer mes', fmt(c.initial), 'text-emerald-400',
         ` <button data-act="editInitial" class="press ml-1 rounded-md bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300"><i data-lucide="pencil" class="inline"></i></button>`)}
       ${row('+', 'Ingresos extra', '', fmt(c.extra), 'text-emerald-400')}
@@ -653,7 +678,10 @@ function viewResumen() {
         <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-emerald-500/10 text-xl text-emerald-400 ring-1 ring-emerald-500/20"><i data-lucide="briefcase"></i></div>
         <div class="min-w-0 flex-1">
           <div class="text-xs text-zinc-400">Trabajado en ${monthLabel(ui.ym, true)} → se cobra en <b class="text-zinc-200">${nextLbl}</b></div>
-          <div class="num text-lg font-semibold text-emerald-300">${fmt(c.work.net)}</div>
+          <div class="flex items-center gap-2">
+            <span class="num text-lg font-semibold text-emerald-300">${fmt(c.work.net)}</span>
+            <span class="rounded-full px-2 py-0.5 text-[10px] font-medium ${mget(ui.ym).paid ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}">${mget(ui.ym).paid ? 'Pagado' : 'Pendiente'}</span>
+          </div>
           <div class="text-[11px] text-zinc-500">${fmtUnits(c.work)} · tarifa ${fmt(c.work.rate)}${c.work.dedAmt > 0 ? ` · desc. ${fmt(c.work.dedAmt)}` : ''}</div>
         </div>
         <span class="text-zinc-600"><i data-lucide="chevron-right"></i></span>
@@ -932,6 +960,8 @@ function viewDias() {
   const rateHint = w.rateFrom === ym ? 'Definida para este mes (aplica en adelante)' : w.rateFrom ? `Heredada de ${monthLabel(w.rateFrom, true)}` : 'Configura tu tarifa diaria';
   const dedHint = w.dedFrom === ym ? 'Definido en este mes (aplica en adelante)' : w.dedFrom ? `Heredado de ${monthLabel(w.dedFrom, true)}` : 'Por defecto 0';
   const prevNet = workCalc(ymAdd(ym, -1)).net;
+  const paidThis = !!mget(ym).paid;
+  const prevPaidD = !!mget(ymAdd(ym, -1)).paid;
 
   const cal = section(`
     ${sectionTitle(`Calendario · ${monthLabel(ym)}`, `<span class="num text-right text-xs text-zinc-400">${fmtUnits(w)}</span>`)}
@@ -990,10 +1020,20 @@ function viewDias() {
       <div class="flex justify-between"><span class="text-zinc-400">Descuento ${w.ded.type === 'fixed' ? '(monto fijo)' : `(${num(w.ded.value)}%)`}</span><span class="num text-rose-400">−${fmt(w.dedAmt)}</span></div>
       <div class="flex justify-between border-t border-zinc-800 pt-2"><span class="font-medium text-zinc-200">Neto a cobrar</span><span class="num font-semibold text-emerald-400">${fmt(w.net)}</span></div>
     </div>
-    <div class="mt-4 rounded-2xl bg-emerald-500/10 p-3 ring-1 ring-emerald-500/20">
+    <div class="mt-4 flex items-center justify-between gap-3 rounded-2xl border p-3 ${paidThis ? 'border-emerald-500/30 bg-emerald-500/[.07]' : 'border-amber-500/30 bg-amber-500/[.07]'}">
+      <div class="min-w-0">
+        <div class="text-sm font-medium text-zinc-100">¿Ya te pagaron lo trabajado en ${monthLabel(ym)}?</div>
+        <div class="mt-0.5 text-[11px] leading-snug text-zinc-400">Al activarlo, estos <span class="num text-zinc-200">${fmt(w.net)}</span> se suman al disponible de ${monthLabel(ymAdd(ym, 1))}</div>
+      </div>
+      <div class="flex shrink-0 flex-col items-end gap-1">
+        <button data-act="toggleHonorPaid" data-ym="${ym}" class="switch ${paidThis ? 'on' : ''}" role="switch" aria-checked="${paidThis}" aria-label="Honorarios de ${monthLabel(ym)} pagados" ${w.net <= 0 && !paidThis ? 'disabled' : ''}></button>
+        <span class="text-[10px] font-medium uppercase tracking-wide ${paidThis ? 'text-emerald-400' : 'text-amber-300'}">${paidThis ? 'Pagado' : 'Pendiente'}</span>
+      </div>
+    </div>
+    <div class="mt-3 rounded-2xl bg-emerald-500/10 p-3 ring-1 ring-emerald-500/20">
       <div class="flex items-center gap-2 text-xs text-emerald-300"><i data-lucide="arrow-right-circle"></i>Regla de mes vencido</div>
-      <p class="mt-1 text-sm text-zinc-300">Lo trabajado en <b>${monthLabel(ym)}</b> no suma a este mes: estará disponible en <b class="text-emerald-300">${monthLabel(ymAdd(ym, 1))}</b>.</p>
-      <p class="mt-1 text-xs text-zinc-500">Este mes cobras <span class="num text-zinc-300">${fmt(prevNet)}</span> por lo trabajado en ${monthLabel(ymAdd(ym, -1))}.</p>
+      <p class="mt-1 text-sm text-zinc-300">Lo trabajado en <b>${monthLabel(ym)}</b> no suma a este mes: estará disponible en <b class="text-emerald-300">${monthLabel(ymAdd(ym, 1))}</b>${paidThis ? '' : ' cuando lo marques como pagado'}.</p>
+      <p class="mt-1 text-xs text-zinc-500">Por lo trabajado en ${monthLabel(ymAdd(ym, -1))} te corresponden <span class="num text-zinc-300">${fmt(prevNet)}</span> · <span class="${prevPaidD ? 'text-emerald-400' : 'text-amber-300'}">${prevPaidD ? 'Pagado' : 'Pendiente'}</span>.</p>
     </div>`);
   return cal + cfg + calc;
 }
@@ -1561,7 +1601,8 @@ function exportExcel() {
         'Días completos': c.work.full, 'Medios días': c.work.half, 'Tarifa diaria': c.work.rate,
         'Bruto tarifa base': c.work.baseGross, 'Días valor distinto': c.work.customCount, 'Bruto días valor distinto': c.work.customGross,
         'Bruto trabajado': c.work.gross, 'Descuento': c.work.dedAmt, 'Neto trabajado (cobra mes sig.)': c.work.net,
-        'Honorarios cobrados (mes ant.)': c.honor, 'Saldo inicial manual': c.initial, 'Ingresos extra': c.extra,
+        'Honorarios esperados (mes ant.)': c.honorExpected, 'Honorarios pagados (Sí/No)': c.prevPaid ? 'Sí' : 'No',
+        'Honorarios cobrados (mes ant.)': c.honor, 'Honorarios por cobrar': c.honorPending, 'Saldo inicial manual': c.initial, 'Ingresos extra': c.extra,
         'Disponible del mes': c.disp, 'Gastos efectivo/débito': c.cash, 'Apartado tarjetas': c.reservedNow,
         'Cuotas tarjeta sin apartar': c.committedUnreserved, 'Cuotas ya respaldadas (no restan)': c.committedReserved,
         'Apartado previo aplicado': c.manualApplied, 'Cuotas sin cubrir (restan)': c.committedUncovered,
@@ -1569,7 +1610,7 @@ function exportExcel() {
         'Apartado guardado pendiente': c.reservedPending,
       };
     });
-    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios cobrados (mes ant.)','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
+    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
 
     const movs = state.transactions.slice().sort((a, b) => a.date.localeCompare(b.date)).map(t => {
       const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -2301,6 +2342,9 @@ function buildSample() {
   add(cur, 3, 'expense', 240000, 'Zapatos deportivos', 'Caprichos', rappi.id, 3, null, true);
   add(cur, 6, 'expense', 85000, 'Domicilios Rappi', 'Alimentación', rappi.id, 1, null, false);
   add(cur, 1, 'income', 200000, 'Reembolso viáticos', 'Reembolso');
+  // Meses pasados ya cobrados (el trabajo del mes actual queda pendiente)
+  s.months[p2].paid = true;
+  s.months[p1].paid = true;
   // Días con valor distinto
   s.months[p1].workDays['6'] = { amount: 250000, note: 'Turno festivo' };
   if (tDay >= 2) s.months[cur].workDays['2'] = { amount: 120000, note: 'Cliente B (medio turno)' };
@@ -2378,6 +2422,13 @@ const actions = {
     if (next === 'none') delete mo.workDays[d]; else mo.workDays[d] = next;
     if (navigator.vibrate) { try { navigator.vibrate(8); } catch (e) {} }
     save(); render();
+  },
+  toggleHonorPaid(el) {
+    const ym = el.dataset.ym; if (!isValidYM(ym)) return;
+    const mo = mset(ym);
+    if (mo.paid) delete mo.paid; else mo.paid = true;
+    save(); render();
+    toast(mo.paid ? 'Honorarios marcados como pagados · sumados al disponible' : 'Honorarios marcados como pendientes · retirados del disponible');
   },
   editCustomDay(el) { openCustomDaySheet(+el.dataset.d); },
   saveCustomDay,

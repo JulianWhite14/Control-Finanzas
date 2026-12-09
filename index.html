@@ -224,12 +224,13 @@ function defaultState() {
   return {
     version: 1,
     settings: { currency: '$', decimals: 0, defaultRate: 0 },
-    months: {},      // 'YYYY-MM': { workDays:{d:'full'|'half'}, rate, deduction:{type,value}, initialBalance }
+    months: {},      // 'YYYY-MM': { workDays:{d:'full'|'half'|{amount,note?}}, rate, deduction:{type,value}, initialBalance }
     cards: [],       // {id,name,color,limit,cutDay,dueDay}
     transactions: [],// {id,type,amount,description,category,date,method,installments,fixedId,createdAt}
     cardPaid: {},    // 'YYYY-MM': { cardId: true }
     fixed: [],       // {id,description,amount,category,method,day}
     cardDates: {},   // 'YYYY-MM': { cardId: {cutDay,dueDay} }  (ajustes por mes)
+    cardSaved: {},   // 'YYYY-MM': { cardId: monto }  (dinero ya guardado aparte para ese pago)
   };
 }
 /** Categoría de gasto válida; las eliminadas o desconocidas pasan a 'Otros'. */
@@ -279,7 +280,13 @@ function sanitize(o) {
         out.workDays = {};
         for (const dd of Object.keys(m.workDays)) {
           const v = m.workDays[dd];
-          if ((v === 'full' || v === 'half') && +dd >= 1 && +dd <= 31) out.workDays[String(+dd)] = v;
+          if (!(+dd >= 1 && +dd <= 31)) continue;
+          if (v === 'full' || v === 'half') out.workDays[String(+dd)] = v;
+          else if (v && typeof v === 'object' && num(v.amount) > 0) {
+            const cd = { amount: num(v.amount) };
+            if (typeof v.note === 'string' && v.note.trim()) cd.note = v.note.trim().slice(0, 60);
+            out.workDays[String(+dd)] = cd;
+          }
         }
       }
       if (m.rate !== undefined && m.rate !== null && Number.isFinite(Number(m.rate))) out.rate = Math.max(0, Number(m.rate));
@@ -293,6 +300,14 @@ function sanitize(o) {
       if (!isValidYM(k) || !o.cardPaid[k]) continue;
       d.cardPaid[k] = {};
       for (const cid of Object.keys(o.cardPaid[k])) if (o.cardPaid[k][cid] && cardIds.has(cid)) d.cardPaid[k][cid] = true;
+    }
+  }
+  if (o.cardSaved && typeof o.cardSaved === 'object') {
+    for (const k of Object.keys(o.cardSaved)) {
+      if (!isValidYM(k) || !o.cardSaved[k] || typeof o.cardSaved[k] !== 'object') continue;
+      const out = {};
+      for (const cid of Object.keys(o.cardSaved[k])) { const v = num(o.cardSaved[k][cid]); if (cardIds.has(cid) && v > 0) out[cid] = v; }
+      if (Object.keys(out).length) d.cardSaved[k] = out;
     }
   }
   if (o.cardDates && typeof o.cardDates === 'object') {
@@ -363,24 +378,34 @@ function inherited(ym, key, fallback) {
 function workCalc(ym) {
   const wd = mget(ym).workDays || {};
   const max = dim(ym);
-  let full = 0, half = 0;
+  let full = 0, half = 0, customCount = 0, customGross = 0;
+  const customDays = [];
   for (const d of Object.keys(wd)) {
     if (+d > max) continue;
-    if (wd[d] === 'full') full++; else if (wd[d] === 'half') half++;
+    const v = wd[d];
+    if (v === 'full') full++;
+    else if (v === 'half') half++;
+    else if (v && typeof v === 'object' && num(v.amount) > 0) {
+      customCount++; customGross += num(v.amount);
+      customDays.push({ d: +d, amount: num(v.amount), note: v.note || '' });
+    }
   }
+  customDays.sort((a, b) => a.d - b.d);
   const rateInfo = inherited(ym, 'rate', state.settings.defaultRate);
   const dedInfo = inherited(ym, 'deduction', { type: 'percent', value: 0 });
   const rate = Math.max(0, num(rateInfo.value));
   const ded = dedInfo.value || { type: 'percent', value: 0 };
   const units = full + half * 0.5;
-  const gross = roundM(units * rate);
+  const baseGross = roundM(units * rate);
+  customGross = roundM(customGross);
+  const gross = roundM(baseGross + customGross);
   let dedAmt = 0;
   if (gross > 0) {
     dedAmt = ded.type === 'fixed'
       ? Math.min(gross, Math.max(0, num(ded.value)))
       : roundM(gross * clamp(num(ded.value), 0, 100) / 100);
   }
-  return { full, half, units, rate, rateFrom: rateInfo.from, ded, dedFrom: dedInfo.from, gross, dedAmt, net: roundM(gross - dedAmt) };
+  return { full, half, units, rate, rateFrom: rateInfo.from, ded, dedFrom: dedInfo.from, baseGross, customCount, customGross, customDays, gross, dedAmt, net: roundM(gross - dedAmt) };
 }
 
 /** Fechas efectivas de una tarjeta en un mes: ajuste del mes si existe, si no las fechas base. */
@@ -452,10 +477,29 @@ function monthCalc(ym, excludeId) {
   const committedReserved = roundM(committed - committedUnreserved);
   const committedPaid = roundM(sum(entries.filter(e => isPaid(ym, e.card.id)), e => e.amount));
   // Apartado guardado: cuotas aún no pagadas de compras apartadas (hechas hasta este mes)
-  const reservedPending = roundM(sum(allEntries().filter(e => e.tx.id !== excludeId && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, e.card.id)), e => e.amount));
+  // Apartado previo (bolsillo) que cubre cuotas sin apartar de este mes, por tarjeta
+  const savedMap = state.cardSaved[ym] || {};
+  const perCard = {};
+  for (const e of unreservedEntries) (perCard[e.card.id] = perCard[e.card.id] || []).push(e);
+  let manualApplied = 0;
+  const uncoveredByCat = {};
+  for (const cid of Object.keys(perCard)) {
+    const list = perCard[cid];
+    const unres = roundM(sum(list, e => e.amount));
+    const applied = Math.min(roundM(num(savedMap[cid])), unres);
+    manualApplied += applied;
+    const factor = unres > 0 ? (unres - applied) / unres : 0;
+    for (const e of list) uncoveredByCat[e.tx.category] = (uncoveredByCat[e.tx.category] || 0) + e.amount * factor;
+  }
+  manualApplied = roundM(manualApplied);
+  const committedUncovered = roundM(committedUnreserved - manualApplied);
+  // Apartado guardado: cuotas aún no pagadas de compras apartadas (hechas hasta este mes) + dinero guardado aparte en pagos no pagados
+  const reservedPending = roundM(
+    sum(allEntries().filter(e => e.tx.id !== excludeId && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, e.card.id)), e => e.amount)
+    + sum(state.cards, c => savedPendingFor(c.id)));
   const honor = prevWork.net;
   const disp = roundM(honor + initial + extra);
-  const spent = roundM(cash + reservedNow + committedUnreserved);
+  const spent = roundM(cash + reservedNow + committedUncovered);
   const free = roundM(disp - spent);
   const pct = disp > 0 ? (spent / disp) * 100 : (spent > 0 ? 100 : 0);
   const t = todayStr(), tym = t.slice(0, 7);
@@ -463,7 +507,7 @@ function monthCalc(ym, excludeId) {
   if (ym === tym) daysLeft = dim(ym) - Number(t.slice(8)) + 1;
   else if (ym > tym) daysLeft = dim(ym);
   const daily = daysLeft > 0 && free > 0 ? free / daysLeft : 0;
-  return { ym, prevWork, work, honor, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
+  return { ym, prevWork, work, honor, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
 }
 
 function cardMonthInfo(card, ym) {
@@ -476,8 +520,19 @@ function cardMonthInfo(card, ym) {
   const daysTo = dayDiff(todayStr(), dueDate);
   // Cupo usado: todas las cuotas sin pagar, incluidas las pendientes de meses anteriores
   const used = roundM(sum(mine.filter(e => !isPaid(e.ym, card.id)), e => e.amount));
-  const reservedPending = roundM(sum(mine.filter(e => e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, card.id)), e => e.amount));
-  return { dts, entries, due, reservedDue, dueDate, daysTo, paid: isPaid(ym, card.id), used, reservedPending };
+  const manualSaved = roundM(num(state.cardSaved[ym] && state.cardSaved[ym][card.id]));
+  const unreservedDue = Math.max(0, roundM(due - reservedDue));
+  const manualApplied = Math.min(manualSaved, unreservedDue);
+  const coveredDue = roundM(reservedDue + manualApplied);
+  const uncoveredDue = Math.max(0, roundM(due - coveredDue));
+  const reservedPending = roundM(sum(mine.filter(e => e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, card.id)), e => e.amount) + savedPendingFor(card.id));
+  return { dts, entries, due, reservedDue, manualSaved, unreservedDue, manualApplied, coveredDue, uncoveredDue, dueDate, daysTo, paid: isPaid(ym, card.id), used, reservedPending };
+}
+/** Dinero guardado aparte para una tarjeta en pagos aún no marcados como pagados. */
+function savedPendingFor(cardId) {
+  let t = 0;
+  for (const k of Object.keys(state.cardSaved)) { const v = num(state.cardSaved[k] && state.cardSaved[k][cardId]); if (v > 0 && !isPaid(k, cardId)) t += v; }
+  return roundM(t);
 }
 
 /* =========================================================
@@ -551,7 +606,7 @@ function viewResumen() {
   const tiles = `<div class="grid grid-cols-2 gap-3">
     ${tile('Disponible del mes', fmt(c.disp), 'text-emerald-400', 'wallet', 'Honorarios + extras')}
     ${tile('Gastos efectivo/débito', fmt(c.cash), 'text-rose-400', 'banknote', `${c.cashTx.length} movimiento${c.cashTx.length === 1 ? '' : 's'}`)}
-    ${tile('Tarjetas este mes', fmt(c.reservedNow + c.committedUnreserved), 'text-violet-400', 'credit-card', `Apartado ${fmt(c.reservedNow)} · cuotas ${fmt(c.committedUnreserved)}`)}
+    ${tile('Tarjetas este mes', fmt(c.reservedNow + c.committedUncovered), 'text-violet-400', 'credit-card', `Apartado ${fmt(c.reservedNow)} · cuotas ${fmt(c.committedUncovered)}`)}
     ${tile('Ingresos extra', fmt(c.extra), 'text-sky-400', 'trending-up', 'Registrados este mes')}
   </div>`;
   const reservedBox = `
@@ -561,7 +616,7 @@ function viewResumen() {
       <div class="min-w-0 flex-1">
         <div class="text-xs text-emerald-300/90">Apartado guardado para tarjetas</div>
         <div class="num text-lg font-semibold text-emerald-300">${fmt(c.reservedPending)}</div>
-        <div class="text-[11px] text-zinc-500">Plata reservada en tu cuenta solo para pagar cuotas aún no pagadas</div>
+        <div class="text-[11px] text-zinc-500">Compras apartadas + dinero ya guardado aparte, para pagos aún no pagados</div>
       </div>
       <span class="text-zinc-600"><i data-lucide="chevron-right"></i></span>
     </div>
@@ -585,7 +640,9 @@ function viewResumen() {
       ${row('=', '<b>Disponible del mes</b>', '', fmt(c.disp), 'text-zinc-50 font-semibold')}
       ${row('−', 'Gastos efectivo/débito', '', fmt(c.cash), 'text-rose-400')}
       ${row('−', 'Apartado tarjetas (compras de este mes)', 'Compras con tarjeta marcadas para apartar', fmt(c.reservedNow), 'text-violet-400')}
-      ${row('−', 'Cuotas de tarjeta sin apartar', c.committedReserved > 0 ? `Vencen este mes · ${fmt(c.committedReserved)} ya respaldado no se resta otra vez` : 'Vencen este mes · compras a crédito normal', fmt(c.committedUnreserved), 'text-violet-400')}
+      ${row('−', 'Cuotas de tarjeta sin cubrir', c.committed > 0
+        ? `Vencen ${fmt(c.committed)} · ya cubierto: ${fmt(c.committedReserved)} por compras apartadas${c.manualApplied > 0 ? ` + ${fmt(c.manualApplied)} por apartado previo guardado` : ''} (no se restan otra vez)`
+        : 'No vencen cuotas este mes', fmt(c.committedUncovered), 'text-violet-400')}
       ${row('=', '<b>Saldo real libre</b>', '', fmt(c.free), freeCls + ' font-semibold')}
     </div>`);
 
@@ -607,7 +664,7 @@ function viewResumen() {
   const byCat = {};
   for (const t of c.cashTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
   for (const t of c.reservedTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
-  for (const e of c.unreservedEntries) byCat[e.tx.category] = (byCat[e.tx.category] || 0) + e.amount;
+  for (const [cat, v] of Object.entries(c.uncoveredByCat)) if (v > 0.005) byCat[cat] = (byCat[cat] || 0) + v;
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const maxCat = cats.length ? cats[0][1] : 0;
   const catHtml = cats.length ? cats.map(([name, val]) => {
@@ -643,6 +700,7 @@ function fmtUnits(w) {
   const parts = [];
   parts.push(`${w.full} día${w.full === 1 ? '' : 's'}`);
   if (w.half) parts.push(`${w.half} medio${w.half === 1 ? '' : 's'}`);
+  if (w.customCount) parts.push(`${w.customCount} con valor distinto`);
   return parts.join(' + ');
 }
 function dueBadge(info) {
@@ -755,7 +813,8 @@ function viewTarjetas() {
   const total = sum(infos, x => x.info.due);
   const paid = sum(infos.filter(x => x.info.paid), x => x.info.due);
   const pending = total - paid;
-  const reservedThis = sum(infos, x => x.info.reservedDue);
+  const reservedThis = sum(infos, x => x.info.coveredDue);
+  const uncoveredThis = sum(infos, x => x.info.uncoveredDue);
   const reservedAll = sum(infos, x => x.info.reservedPending);
 
   const head = `<section class="rounded-3xl border border-zinc-800 p-5" style="background: radial-gradient(120% 100% at 100% 0%, rgba(139,92,246,.18), transparent 55%), linear-gradient(160deg,#18181b,#0c0c0e)">
@@ -771,7 +830,7 @@ function viewTarjetas() {
         <div class="text-[11px] text-emerald-300/90">Apartado guardado para tarjetas</div>
         <div class="num font-semibold text-emerald-300">${fmt(reservedAll)}</div>
       </div>
-      <div class="text-right text-[10px] leading-tight text-zinc-500">De este pago<br><span class="num text-[12px] text-zinc-300">${fmt(reservedThis)}</span> respaldado</div>
+      <div class="text-right text-[10px] leading-tight text-zinc-500">De este pago<br><span class="num text-[12px] text-emerald-300">${fmt(reservedThis)}</span> respaldado<br><span class="num text-[12px] ${uncoveredThis > 0 ? 'text-amber-300' : 'text-zinc-300'}">${fmt(uncoveredThis)}</span> falta cubrir</div>
     </div>
   </section>`;
 
@@ -797,7 +856,10 @@ function viewTarjetas() {
               <span>Corte día ${info.dts.cutDay} · Pago día ${info.dts.dueDay}</span>
               ${info.dts.isCustom ? '<span class="rounded-full bg-black/30 px-1.5 py-0.5 text-[10px] text-amber-200">Ajustado este mes</span>' : ''}
             </div>
-            <button data-act="cardDates" data-id="${card.id}" class="press mt-2 inline-flex items-center gap-1 rounded-full bg-black/25 px-2.5 py-1 text-[11px] text-zinc-100"><i data-lucide="calendar-clock"></i>Fechas de este mes</button>
+            <div class="mt-2 flex flex-wrap gap-1.5">
+              <button data-act="cardDates" data-id="${card.id}" class="press inline-flex items-center gap-1 rounded-full bg-black/25 px-2.5 py-1 text-[11px] text-zinc-100"><i data-lucide="calendar-clock"></i>Fechas de este mes</button>
+              <button data-act="cardSaved" data-id="${card.id}" class="press inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] ${info.manualSaved > 0 ? 'bg-emerald-500/25 text-emerald-100' : 'bg-black/25 text-zinc-100'}"><i data-lucide="piggy-bank"></i>Ya guardado${info.manualSaved > 0 ? ` <span class="num">${fmt(info.manualSaved)}</span>` : ''}</button>
+            </div>
           </div>
           <button data-act="editCard" data-id="${card.id}" class="press grid h-8 w-8 place-items-center rounded-full bg-black/25 text-zinc-200" aria-label="Editar tarjeta"><i data-lucide="pencil"></i></button>
         </div>
@@ -812,13 +874,19 @@ function viewTarjetas() {
           <div>
             <div class="text-[11px] text-zinc-500">A pagar en ${monthLabel(ui.ym, true)} · límite ${fmtDate(info.dueDate)}</div>
             <div class="num text-xl font-bold ${info.paid ? 'text-emerald-400 line-through decoration-emerald-400/40' : 'text-zinc-50'}">${fmt(info.due)}</div>
-            ${info.reservedDue > 0 ? `<div class="text-[11px] text-emerald-400/90">${fmt(info.reservedDue)} respaldado${info.due - info.reservedDue > 0 ? ` · ${fmt(info.due - info.reservedDue)} a crédito` : ''}</div>` : ''}
+
           </div>
           <div class="flex flex-col items-end gap-1.5">
             <button data-act="togglePaid" data-id="${card.id}" class="switch ${info.paid ? 'on' : ''}" role="switch" aria-checked="${info.paid}" aria-label="Marcar como pagada" ${info.due <= 0 && !info.paid ? 'disabled style="opacity:.35"' : ''}></button>
             <span class="text-[10px] uppercase tracking-wide ${info.paid ? 'text-emerald-400' : 'text-zinc-500'}">${info.paid ? 'Pagada' : 'Marcar pagada'}</span>
           </div>
         </div>
+        ${info.due > 0 || info.manualSaved > 0 ? `<div class="mt-3 grid grid-cols-3 gap-2 text-center">
+          <div class="rounded-xl bg-zinc-800/50 px-1.5 py-2"><div class="text-[10px] text-zinc-500">Total al banco</div><div class="num text-[13px] font-semibold text-zinc-100">${fmt(info.due)}</div></div>
+          <div class="rounded-xl bg-emerald-500/10 px-1.5 py-2 ring-1 ring-emerald-500/20"><div class="text-[10px] text-emerald-300/80">Respaldado</div><div class="num text-[13px] font-semibold text-emerald-300">${fmt(info.coveredDue)}</div></div>
+          <div class="rounded-xl px-1.5 py-2 ${info.uncoveredDue > 0 ? 'bg-amber-500/10 ring-1 ring-amber-500/20' : 'bg-zinc-800/50'}"><div class="text-[10px] ${info.uncoveredDue > 0 ? 'text-amber-300/80' : 'text-zinc-500'}">Falta cubrir</div><div class="num text-[13px] font-semibold ${info.uncoveredDue > 0 ? 'text-amber-300' : 'text-zinc-300'}">${fmt(info.uncoveredDue)}</div></div>
+        </div>
+        ${info.coveredDue > 0 || info.manualSaved > 0 ? `<div class="mt-1.5 text-[11px] leading-snug text-zinc-500">Respaldado = ${fmt(info.reservedDue)} de compras apartadas${info.manualSaved > 0 ? ` + ${fmt(info.manualApplied)} de apartado previo guardado${info.manualSaved > info.manualApplied ? ` (tienes ${fmt(info.manualSaved)} guardado; ${fmt(info.manualSaved - info.manualApplied)} sobra)` : ''}` : ''}.</div>` : ''}` : ''}
         <div class="mt-3 flex items-center gap-2">
           <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800"><div class="bar-fill h-full rounded-full" style="width:0%;background:${urgColor}" data-w="${urg}"></div></div>
           ${dueBadge(info)}
@@ -856,24 +924,32 @@ function viewDias() {
     let cls = 'bg-zinc-800/60 text-zinc-300', style = '';
     if (st === 'full') cls = 'bg-emerald-500 text-zinc-950 font-semibold shadow-md shadow-emerald-500/20';
     else if (st === 'half') { cls = 'text-zinc-950 font-semibold'; style = 'background: linear-gradient(135deg, #f59e0b 50%, #3f3f46 50%);'; }
+    else if (st && typeof st === 'object') { cls = 'text-white font-semibold shadow-md shadow-violet-500/25'; style = 'background:#8b5cf6;'; }
     else if (weekend) cls = 'bg-zinc-900 text-zinc-600';
-    cells += `<button data-act="day" data-d="${d}" class="day-cell relative aspect-square rounded-xl text-sm ${cls} ${isToday ? 'ring-2 ring-sky-400 ring-offset-2 ring-offset-zinc-950' : ''}" style="${style}">${d}${st === 'half' ? '<span class="absolute bottom-0.5 right-1 text-[8px] font-bold text-zinc-200">½</span>' : ''}</button>`;
+    cells += `<button data-act="day" data-d="${d}" class="day-cell relative aspect-square rounded-xl text-sm ${cls} ${isToday ? 'ring-2 ring-sky-400 ring-offset-2 ring-offset-zinc-950' : ''}" style="${style}">${d}${st === 'half' ? '<span class="absolute bottom-0.5 right-1 text-[8px] font-bold text-zinc-200">½</span>' : ''}${st && typeof st === 'object' ? '<span class="absolute right-1 top-0.5 text-[9px] font-bold text-violet-100">$</span>' : ''}</button>`;
   }
-  const brushBtn = (val, label, dot) => `<button data-act="brush" data-v="${val}" class="press flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium ${ui.brush === val ? 'bg-zinc-700 text-white shadow' : 'text-zinc-400'}"><span class="h-2.5 w-2.5 rounded-full" style="${dot}"></span>${label}</button>`;
+  const brushBtn = (val, label, dot) => `<button data-act="brush" data-v="${val}" class="press flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium leading-tight ${ui.brush === val ? 'bg-zinc-700 text-white shadow' : 'text-zinc-400'}"><span class="h-2.5 w-2.5 shrink-0 rounded-full" style="${dot}"></span><span class="text-center">${label}</span></button>`;
   const rateHint = w.rateFrom === ym ? 'Definida para este mes (aplica en adelante)' : w.rateFrom ? `Heredada de ${monthLabel(w.rateFrom, true)}` : 'Configura tu tarifa diaria';
   const dedHint = w.dedFrom === ym ? 'Definido en este mes (aplica en adelante)' : w.dedFrom ? `Heredado de ${monthLabel(w.dedFrom, true)}` : 'Por defecto 0';
   const prevNet = workCalc(ymAdd(ym, -1)).net;
 
   const cal = section(`
-    ${sectionTitle(`Calendario · ${monthLabel(ym)}`, `<span class="num text-xs text-zinc-400">${fmtUnits(w)} = <b class="text-zinc-200">${w.units}</b> días</span>`)}
-    <div class="mb-3 flex gap-1 rounded-xl bg-zinc-800/60 p-1">
+    ${sectionTitle(`Calendario · ${monthLabel(ym)}`, `<span class="num text-right text-xs text-zinc-400">${fmtUnits(w)}</span>`)}
+    <div class="mb-3 grid grid-cols-4 gap-1 rounded-xl bg-zinc-800/60 p-1">
       ${brushBtn('full', 'Completo', 'background:#10b981')}
       ${brushBtn('half', 'Medio día', 'background:linear-gradient(135deg,#f59e0b 50%,#52525b 50%)')}
       ${brushBtn('none', 'No trabajado', 'background:#3f3f46')}
+      ${brushBtn('custom', 'Otro valor', 'background:#8b5cf6')}
     </div>
     <div class="mb-1.5 grid grid-cols-7 gap-1.5 text-center text-[10px] font-semibold uppercase text-zinc-500">${['L','M','M','J','V','S','D'].map(x => `<div>${x}</div>`).join('')}</div>
     <div class="grid grid-cols-7 gap-1.5">${cells}</div>
-    <p class="mt-3 text-[11px] text-zinc-500">Elige un modo y toca los días. Tocar de nuevo un día con el mismo modo lo desmarca.</p>
+    <p class="mt-3 text-[11px] text-zinc-500">${ui.brush === 'custom' ? 'Modo <b class="text-violet-300">Otro valor</b>: toca un día para escribir cuánto ganaste ese día.' : 'Elige un modo y toca los días. Tocar de nuevo un día con el mismo modo lo desmarca.'}</p>
+    ${w.customDays.length ? `<div class="mt-3 rounded-xl border border-violet-500/25 bg-violet-500/[.06] p-2.5">
+      <div class="mb-1 flex items-center justify-between text-[11px] font-medium text-violet-300"><span>Días con valor distinto</span><span class="num">${fmt(w.customGross)}</span></div>
+      ${w.customDays.map(cd => `<button data-act="editCustomDay" data-d="${cd.d}" class="press flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs hover:bg-zinc-800/50">
+        <span class="min-w-0 truncate text-zinc-300">${fmtDate(`${ym}-${pad(cd.d)}`)}${cd.note ? ` · <span class="text-zinc-500">${esc(cd.note)}</span>` : ''}</span>
+        <span class="num shrink-0 font-medium text-violet-200">${fmt(cd.amount)}</span></button>`).join('')}
+    </div>` : ''}
     <div class="mt-3 grid grid-cols-2 gap-2">
       <button data-act="markWeekdays" class="press flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 py-2 text-xs text-zinc-300"><i data-lucide="calendar-check"></i>Lun–Vie completos</button>
       <button data-act="clearDays" class="press flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 py-2 text-xs text-zinc-300"><i data-lucide="eraser"></i>Limpiar mes</button>
@@ -908,7 +984,9 @@ function viewDias() {
   const calc = section(`
     ${sectionTitle('Liquidación del mes')}
     <div class="space-y-2 text-sm">
-      <div class="flex justify-between"><span class="text-zinc-400">Bruto (${w.units} × ${fmt(w.rate)})</span><span class="num text-zinc-200">${fmt(w.gross)}</span></div>
+      <div class="flex justify-between gap-3"><span class="text-zinc-400">${w.customCount ? 'Días tarifa base' : 'Bruto'} (${w.units} × ${fmt(w.rate)})</span><span class="num text-zinc-200">${fmt(w.baseGross)}</span></div>
+      ${w.customCount ? `<div class="flex justify-between gap-3"><span class="text-zinc-400">Días con valor distinto (${w.customCount})</span><span class="num text-violet-300">${fmt(w.customGross)}</span></div>
+      <div class="flex justify-between gap-3"><span class="text-zinc-300">Bruto total</span><span class="num text-zinc-100">${fmt(w.gross)}</span></div>` : ''}
       <div class="flex justify-between"><span class="text-zinc-400">Descuento ${w.ded.type === 'fixed' ? '(monto fijo)' : `(${num(w.ded.value)}%)`}</span><span class="num text-rose-400">−${fmt(w.dedAmt)}</span></div>
       <div class="flex justify-between border-t border-zinc-800 pt-2"><span class="font-medium text-zinc-200">Neto a cobrar</span><span class="num font-semibold text-emerald-400">${fmt(w.net)}</span></div>
     </div>
@@ -1210,6 +1288,71 @@ function saveCard() {
   toast(i >= 0 ? 'Tarjeta actualizada' : 'Tarjeta creada');
 }
 
+/* ---------------- Día con valor personalizado ---------------- */
+function openCustomDaySheet(d) {
+  const ym = ui.ym;
+  if (!(d >= 1 && d <= dim(ym))) return;
+  const v = (mget(ym).workDays || {})[String(d)];
+  const w = workCalc(ym);
+  const isCustom = v && typeof v === 'object';
+  const prefill = isCustom ? v.amount : (v === 'half' ? w.rate * 0.5 : w.rate);
+  const status = isCustom ? 'Valor personalizado' : v === 'full' ? 'Marcado como día completo' : v === 'half' ? 'Marcado como medio día' : 'Sin marcar';
+  openSheet(`
+    <div class="mb-4 flex items-center gap-3 rounded-2xl bg-violet-500/10 p-3 ring-1 ring-violet-500/20">
+      <div class="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-violet-500 text-lg font-bold text-white">${d}</div>
+      <div><div class="text-sm font-medium text-zinc-100">${fmtDate(`${ym}-${pad(d)}`, true)}</div><div class="text-[11px] text-zinc-400">${status} · tarifa base ${fmt(w.rate)}</div></div>
+    </div>
+    <label class="${labelCls}" for="cday-amount">Valor ganado ese día</label>
+    <div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-violet-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="cday-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0" value="${amountToInput(prefill)}"></div>
+    <label class="${labelCls} mt-4" for="cday-note">Nota opcional</label>
+    <input id="cday-note" maxlength="60" class="${inputCls}" placeholder="Ej. Turno festivo, Cliente B" value="${esc(isCustom ? v.note || '' : '')}">
+    <p class="mt-2 text-[11px] text-zinc-500">Este valor reemplaza la tarifa base solo para este día y también se cobra a mes vencido (con el descuento del mes).</p>
+    <button data-act="saveCustomDay" data-d="${d}" class="press mt-4 w-full rounded-2xl bg-violet-500 py-3.5 font-semibold text-white">Guardar</button>
+    ${v ? `<button data-act="removeCustomDay" data-d="${d}" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm text-rose-400"><i data-lucide="trash-2"></i>Quitar día</button>` : ''}`,
+    { title: 'Valor de este día', onMount: () => { const i = $('#cday-amount'); if (i) { i.focus({ preventScroll: true }); i.select(); } } });
+}
+function saveCustomDay(el) {
+  const d = String(+el.dataset.d);
+  const amount = roundM(parseAmount($('#cday-amount').value));
+  if (!(amount > 0) || !Number.isFinite(amount)) { shake($('#cday-amount')); toast('Ingresa un valor mayor a 0', 'error'); return; }
+  const note = $('#cday-note').value.trim().slice(0, 60);
+  const mo = mset(ui.ym); mo.workDays = mo.workDays || {};
+  mo.workDays[d] = note ? { amount, note } : { amount };
+  save(); closeSheet(); render(); toast(`Día ${d}: ${fmt(amount)}`);
+}
+
+/* ---------------- Dinero ya guardado para una tarjeta ---------------- */
+function openCardSavedSheet(card) {
+  const ym = ui.ym;
+  const info = cardMonthInfo(card, ym);
+  openSheet(`
+    <div class="mb-4 flex items-center gap-3 rounded-2xl p-3" style="background: linear-gradient(135deg, ${card.color}40, transparent)">
+      <span class="h-8 w-1.5 rounded-full" style="background:${card.color}"></span>
+      <div><div class="text-sm font-semibold text-white">${esc(card.name)} · pago de ${monthLabel(ym)}</div>
+      <div class="text-[11px] text-zinc-400">Total ${fmt(info.due)} · compras apartadas ${fmt(info.reservedDue)} · sin apartar ${fmt(info.unreservedDue)}</div></div>
+    </div>
+    <label class="${labelCls}" for="csv-amount">Dinero que ya tengo guardado para este pago</label>
+    <div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="csv-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0" value="${amountToInput(info.manualSaved)}"></div>
+    <p class="mt-2 rounded-xl bg-amber-500/10 p-3 text-[11px] leading-snug text-amber-200 ring-1 ring-amber-500/20">Ingresa aquí plata que ya tienes separada aparte (no la sumes al Saldo inicial del mes para no contarla dos veces).</p>
+    <p class="mt-2 text-[11px] text-zinc-500">Cubre primero las cuotas sin apartar de este pago (${fmt(info.unreservedDue)}); lo que cubra deja de restarse de tu saldo libre de ${monthLabel(ym)}.</p>
+    <button data-act="saveCardSaved" data-id="${card.id}" class="press mt-4 w-full rounded-2xl bg-emerald-500 py-3.5 font-semibold text-zinc-950">Guardar</button>
+    ${info.manualSaved > 0 ? `<button data-act="removeCardSaved" data-id="${card.id}" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm text-rose-400"><i data-lucide="trash-2"></i>Quitar dinero guardado</button>` : ''}`,
+    { title: 'Ya guardado', onMount: () => { const i = $('#csv-amount'); if (i) i.focus({ preventScroll: true }); } });
+}
+function setCardSaved(cardId, ym, v) {
+  if (v > 0) { state.cardSaved[ym] = state.cardSaved[ym] || {}; state.cardSaved[ym][cardId] = v; }
+  else if (state.cardSaved[ym]) { delete state.cardSaved[ym][cardId]; if (!Object.keys(state.cardSaved[ym]).length) delete state.cardSaved[ym]; }
+}
+function saveCardSaved(el) {
+  const card = cardById(el.dataset.id); if (!card) return;
+  const raw = $('#csv-amount').value.trim();
+  const v = raw === '' ? 0 : roundM(parseAmount(raw));
+  if (!Number.isFinite(v) || v < 0) { shake($('#csv-amount')); toast('Monto inválido', 'error'); return; }
+  setCardSaved(card.id, ui.ym, v);
+  save(); closeSheet(); render();
+  toast(v > 0 ? `${fmt(v)} guardado para ${card.name}` : 'Dinero guardado eliminado');
+}
+
 /* ---------------- Fechas de corte/pago por mes ---------------- */
 function openCardDatesSheet(card) {
   const ym = ui.ym;
@@ -1383,6 +1526,7 @@ function monthRange() {
   allEntries().forEach(e => set.add(e.ym));
   Object.keys(state.months).forEach(k => { set.add(k); const wd = state.months[k].workDays; if (wd && Object.keys(wd).length) set.add(ymAdd(k, 1)); });
   Object.keys(state.cardPaid).forEach(k => set.add(k));
+  Object.keys(state.cardSaved).forEach(k => set.add(k));
   const arr = [...set].filter(isValidYM).sort();
   const out = [];
   let cur = arr[0];
@@ -1415,15 +1559,17 @@ function exportExcel() {
       return {
         'Mes': monthLabel(ym), 'Clave': ym,
         'Días completos': c.work.full, 'Medios días': c.work.half, 'Tarifa diaria': c.work.rate,
+        'Bruto tarifa base': c.work.baseGross, 'Días valor distinto': c.work.customCount, 'Bruto días valor distinto': c.work.customGross,
         'Bruto trabajado': c.work.gross, 'Descuento': c.work.dedAmt, 'Neto trabajado (cobra mes sig.)': c.work.net,
         'Honorarios cobrados (mes ant.)': c.honor, 'Saldo inicial manual': c.initial, 'Ingresos extra': c.extra,
         'Disponible del mes': c.disp, 'Gastos efectivo/débito': c.cash, 'Apartado tarjetas': c.reservedNow,
         'Cuotas tarjeta sin apartar': c.committedUnreserved, 'Cuotas ya respaldadas (no restan)': c.committedReserved,
+        'Apartado previo aplicado': c.manualApplied, 'Cuotas sin cubrir (restan)': c.committedUncovered,
         'Total a pagar tarjetas (banco)': c.committed, 'Saldo real libre': c.free, '% consumido': Math.round(c.pct * 10) / 10,
         'Apartado guardado pendiente': c.reservedPending,
       };
     });
-    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios cobrados (mes ant.)','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
+    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios cobrados (mes ant.)','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
 
     const movs = state.transactions.slice().sort((a, b) => a.date.localeCompare(b.date)).map(t => {
       const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -1444,11 +1590,24 @@ function exportExcel() {
         'Fechas ajustadas': dCompra.isCustom || dPago.isCustom ? 'Sí' : 'No',
         'Mes de pago': monthLabel(e.ym), 'Clave mes': e.ym, 'Fecha compra': e.tx.date, 'Descripción': e.tx.description,
         'Cuota': `${e.n}/${e.total}`, 'Valor cuota': e.amount, 'Apartado inmediato': e.tx.reserveNow ? 'Sí' : 'No',
+        'Ya guardado aparte (pago del mes)': roundM(num(state.cardSaved[e.ym] && state.cardSaved[e.ym][e.card.id])),
         'Estado': isPaid(e.ym, e.card.id) ? 'Pagada' : 'Pendiente',
       };
     });
     if (!cuotas.length) state.cards.forEach(c => cuotas.push({ 'Tarjeta': c.name, 'Cupo total': c.limit, 'Corte (mes de compra)': c.cutDay, 'Día límite pago (mes de pago)': c.dueDay }));
-    addSheet(wb, cuotas, 'Tarjetas', ['Cupo total', 'Valor cuota']);
+    addSheet(wb, cuotas, 'Tarjetas', ['Cupo total', 'Valor cuota', 'Ya guardado aparte (pago del mes)']);
+    const pagos = [];
+    monthRange().forEach(ym => state.cards.forEach(card => {
+      const i = cardMonthInfo(card, ym);
+      if (i.due <= 0 && i.manualSaved <= 0) return;
+      pagos.push({
+        'Tarjeta': card.name, 'Mes de pago': monthLabel(ym), 'Clave mes': ym, 'Fecha límite': i.dueDate,
+        'Total a pagar (banco)': i.due, 'Compras apartadas': i.reservedDue, 'Ya guardado aparte': i.manualSaved,
+        'Apartado previo aplicado': i.manualApplied, 'Respaldado total': i.coveredDue, 'Falta cubrir del mes': i.uncoveredDue,
+        'Estado': i.paid ? 'Pagada' : 'Pendiente',
+      });
+    }));
+    addSheet(wb, pagos, 'Pagos por Tarjeta', ['Total a pagar (banco)', 'Compras apartadas', 'Ya guardado aparte', 'Apartado previo aplicado', 'Respaldado total', 'Falta cubrir del mes']);
 
     const dias = [];
     Object.keys(state.months).sort().forEach(ym => {
@@ -1456,10 +1615,14 @@ function exportExcel() {
       const w = workCalc(ym);
       Object.keys(wd).map(Number).filter(d => d <= dim(ym)).sort((a, b) => a - b).forEach(d => {
         const date = `${ym}-${pad(d)}`;
+        const v = wd[d];
+        const custom = v && typeof v === 'object';
+        if (!custom && v !== 'full' && v !== 'half') return;
         dias.push({
           'Mes trabajado': monthLabel(ym), 'Fecha': date, 'Día': DOW_S[new Date(date + 'T12:00:00').getDay()],
-          'Estado': wd[d] === 'full' ? 'Día completo' : 'Medio día', 'Tarifa diaria': w.rate,
-          'Valor bruto': roundM(w.rate * (wd[d] === 'full' ? 1 : 0.5)), 'Se cobra en': monthLabel(ymAdd(ym, 1)),
+          'Estado': custom ? 'Valor distinto' : v === 'full' ? 'Día completo' : 'Medio día', 'Tarifa diaria': w.rate,
+          'Valor bruto': custom ? roundM(v.amount) : roundM(w.rate * (v === 'full' ? 1 : 0.5)),
+          'Nota': custom ? (v.note || '') : '', 'Se cobra en': monthLabel(ymAdd(ym, 1)),
         });
       });
     });
@@ -2138,6 +2301,11 @@ function buildSample() {
   add(cur, 3, 'expense', 240000, 'Zapatos deportivos', 'Caprichos', rappi.id, 3, null, true);
   add(cur, 6, 'expense', 85000, 'Domicilios Rappi', 'Alimentación', rappi.id, 1, null, false);
   add(cur, 1, 'income', 200000, 'Reembolso viáticos', 'Reembolso');
+  // Días con valor distinto
+  s.months[p1].workDays['6'] = { amount: 250000, note: 'Turno festivo' };
+  if (tDay >= 2) s.months[cur].workDays['2'] = { amount: 120000, note: 'Cliente B (medio turno)' };
+  // Dinero ya guardado aparte para el pago de Mastercard de este mes
+  s.cardSaved[cur] = { [mc.id]: 200000 };
   s.cardPaid[p2] = { [visa.id]: true, [mc.id]: true };
   s.cardPaid[p1] = { [visa.id]: true, [mc.id]: true };
   return sanitize(s);
@@ -2187,6 +2355,7 @@ const actions = {
     state.fixed.forEach(f => { if (f.method === id) f.method = 'cash'; });
     Object.values(state.cardPaid).forEach(m => { delete m[id]; });
     Object.keys(state.cardDates).forEach(k => clearCardDates(id, k));
+    Object.keys(state.cardSaved).forEach(k => setCardSaved(id, k, 0));
     if (ui.filterMethod === id) ui.filterMethod = 'all';
     save(); closeSheet(); render(); toast('Tarjeta eliminada');
   },
@@ -2201,6 +2370,7 @@ const actions = {
   brush(el) { ui.brush = el.dataset.v; render(); },
   day(el) {
     const d = el.dataset.d;
+    if (ui.brush === 'custom') { openCustomDaySheet(+d); return; }
     const mo = mset(ui.ym); mo.workDays = mo.workDays || {};
     const cur = mo.workDays[d] || 'none';
     let next = ui.brush;
@@ -2209,6 +2379,15 @@ const actions = {
     if (navigator.vibrate) { try { navigator.vibrate(8); } catch (e) {} }
     save(); render();
   },
+  editCustomDay(el) { openCustomDaySheet(+el.dataset.d); },
+  saveCustomDay,
+  removeCustomDay(el) {
+    const mo = mset(ui.ym); if (mo.workDays) delete mo.workDays[String(+el.dataset.d)];
+    save(); closeSheet(); render(); toast('Día quitado');
+  },
+  cardSaved(el) { const c = cardById(el.dataset.id); if (c) openCardSavedSheet(c); },
+  saveCardSaved,
+  removeCardSaved(el) { setCardSaved(el.dataset.id, ui.ym, 0); save(); closeSheet(); render(); toast('Dinero guardado eliminado'); },
   markWeekdays() {
     const mo = mset(ui.ym); mo.workDays = mo.workDays || {};
     const { y, m } = ymParts(ui.ym);

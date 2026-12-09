@@ -92,7 +92,7 @@
         <button data-act="nextMonth" class="press grid h-9 w-9 place-items-center rounded-full text-xl text-zinc-400 hover:bg-zinc-800" aria-label="Mes siguiente"><i data-lucide="chevron-right"></i></button>
       </div>
       <div class="flex w-20 justify-end">
-        <button data-act="openSettings" class="press grid h-9 w-9 place-items-center rounded-full text-xl text-zinc-400 hover:bg-zinc-800" aria-label="Ajustes y respaldos"><i data-lucide="settings"></i></button>
+        <button data-act="openSettings" class="press relative grid h-9 w-9 place-items-center rounded-full text-xl text-zinc-400 hover:bg-zinc-800" aria-label="Ajustes y respaldos"><i data-lucide="settings"></i><span id="sync-dot" class="absolute right-1 top-1 hidden h-2.5 w-2.5 rounded-full ring-2 ring-zinc-950 transition-colors"></span></button>
       </div>
     </div>
   </header>
@@ -126,6 +126,13 @@
 
 <script>
 'use strict';
+/* ---------- Sincronización en la nube (Supabase) ---------- */
+const SUPABASE_URL = 'https://obagpjjvshsbrfwbzsuh.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_FGZ_oXjVBNS8nT3kzZzRjQ_g2wY_7WC';
+const SUPABASE_CDN = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
+const SYNC_META_KEY = 'mesvencido.sync.v1';                 // solo marcas de tiempo, nunca contraseñas
+const SYNC_BACKUP_KEY = 'mesvencido.finanzas.respaldo-sync'; // copia de lo que se reemplazó al sincronizar
+const cloud = { lib: 'idle', client: null, user: null, status: 'local', error: '', timer: null, chain: Promise.resolve() };
 /* =========================================================
    CONSTANTES
    ========================================================= */
@@ -345,10 +352,18 @@ function load() {
 }
 let state = load();
 let _entries = null;
+function loadSyncMeta() { try { return JSON.parse(localStorage.getItem(SYNC_META_KEY)) || {}; } catch (e) { return {}; } }
+let syncMeta = loadSyncMeta();
+function saveSyncMeta() { try { localStorage.setItem(SYNC_META_KEY, JSON.stringify(syncMeta)); } catch (e) {} }
 function save() {
   _entries = null;
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
   catch (e) { toast('No se pudo guardar en el dispositivo (almacenamiento lleno).', 'error'); }
+  // Marca el cambio local y programa la subida a la nube (debounce 1 s)
+  syncMeta.localUpdatedAt = new Date().toISOString();
+  syncMeta.dirty = true;
+  saveSyncMeta();
+  schedulePush();
 }
 
 const ui = { tab: 'resumen', ym: todayYM(), filterType: 'all', filterMethod: 'all', brush: 'full', openCards: {} };
@@ -1519,6 +1534,7 @@ function openSettings() {
     <div class="min-w-0"><div class="text-sm font-medium text-zinc-100">${title}</div><div class="text-[11px] text-zinc-500">${sub}</div></div></button>`;
   openSheet(`
     <div class="space-y-5">
+      <div id="cloud-box"></div>
       <div>
         <div class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">Formato de moneda</div>
         <div class="grid grid-cols-2 gap-3">
@@ -1549,6 +1565,8 @@ function openSettings() {
       </div>
       <p class="pb-1 text-center text-[11px] text-zinc-600">Guardado automático en este dispositivo · ${state.transactions.length} movimientos · ${state.cards.length} tarjetas · ${size} KB</p>
     </div>`, { title: 'Ajustes', onMount: () => {
+      renderCloudBox();
+      if (cloud.lib === 'idle' || cloud.lib === 'failed') initCloud();
       $('#set-cur').addEventListener('input', e => { state.settings.currency = e.target.value.slice(0, 5); save(); $('#fmt-preview').textContent = fmt(1234567.5); render(); });
     } });
 }
@@ -2356,6 +2374,264 @@ function buildSample() {
 }
 
 /* =========================================================
+   SINCRONIZACIÓN CON SUPABASE (tabla user_state)
+   ========================================================= */
+function loadScriptOnce(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const old = document.querySelector(`script[data-src="${url}"]`);
+    if (old) old.remove();
+    const sc = document.createElement('script');
+    sc.src = url; sc.async = true; sc.dataset.src = url;
+    const t = setTimeout(() => { sc.remove(); reject(new Error('timeout')); }, timeoutMs);
+    sc.onload = () => { clearTimeout(t); resolve(); };
+    sc.onerror = () => { clearTimeout(t); sc.remove(); reject(new Error('cdn')); };
+    document.head.appendChild(sc);
+  });
+}
+const isEmptyState = st => !st.transactions.length && !st.cards.length && !st.fixed.length && !Object.keys(st.months).length && !Object.keys(st.cardSaved || {}).length;
+const stateSummary = st => `${st.transactions.length} movimiento${st.transactions.length === 1 ? '' : 's'} · ${st.cards.length} tarjeta${st.cards.length === 1 ? '' : 's'}`;
+const fmtStamp = iso => { const d = new Date(iso); return isNaN(d) ? '—' : d.toLocaleString('es-CO', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
+
+async function initCloud() {
+  if (cloud.lib === 'loading' || cloud.lib === 'ready') return;
+  cloud.lib = 'loading'; renderCloudBox();
+  try {
+    if (!(window.supabase && window.supabase.createClient)) await loadScriptOnce(SUPABASE_CDN, 15000);
+    if (!(window.supabase && window.supabase.createClient)) throw new Error('lib');
+    cloud.client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    });
+    cloud.lib = 'ready';
+    cloud.client.auth.onAuthStateChange((event, session) => {
+      const prevId = cloud.user && cloud.user.id;
+      cloud.user = session && session.user ? session.user : null;
+      if (!cloud.user) { clearTimeout(cloud.timer); cloud.timer = null; setStatus('local'); }
+      else if (cloud.user.id !== prevId) setTimeout(() => syncNow(), 0); // fuera del callback (evita bloqueos de supabase-js)
+      renderCloudBox();
+    });
+  } catch (e) {
+    console.warn('Supabase no disponible, modo local:', e && e.message);
+    cloud.lib = 'failed'; cloud.client = null; cloud.user = null; setStatus('local');
+  }
+  renderCloudBox();
+}
+function setStatus(st, err) {
+  cloud.status = st;
+  if (err !== undefined) cloud.error = err;
+  else if (st !== 'error') cloud.error = '';
+  const dot = $('#sync-dot');
+  if (dot) {
+    const map = { synced: 'bg-emerald-400', pending: 'bg-amber-400', syncing: 'bg-amber-400', offline: 'bg-zinc-500', error: 'bg-rose-500' };
+    dot.className = `absolute right-1 top-1 h-2.5 w-2.5 rounded-full ring-2 ring-zinc-950 transition-colors ${map[st] || ''} ${st === 'local' ? 'hidden' : ''}`;
+    dot.title = statusLabel(st);
+  }
+  renderCloudBox();
+}
+function statusLabel(st) {
+  return { synced: 'Sincronizado', pending: 'Guardando...', syncing: 'Guardando...', offline: 'Sin conexión', error: 'Error', local: 'Solo en este dispositivo' }[st] || st;
+}
+function enqueue(task) {
+  cloud.chain = cloud.chain.then(task).catch(err => {
+    console.warn('Sync:', err);
+    const msg = err && (err.message || err.error_description || err.details) ? String(err.message || err.error_description || err.details) : 'No se pudo sincronizar';
+    setStatus(navigator.onLine ? 'error' : 'offline', navigator.onLine ? msg : '');
+  });
+  return cloud.chain;
+}
+function schedulePush() {
+  if (!cloud.client || !cloud.user) return;
+  clearTimeout(cloud.timer);
+  setStatus(navigator.onLine ? 'pending' : 'offline');
+  cloud.timer = setTimeout(() => { cloud.timer = null; enqueue(pushTask); }, 1000);
+}
+function flushPush() {
+  if (cloud.timer) { clearTimeout(cloud.timer); cloud.timer = null; return enqueue(pushTask); }
+  return cloud.chain;
+}
+function syncNow() { if (cloud.client && cloud.user) { clearTimeout(cloud.timer); cloud.timer = null; return enqueue(reconcileTask); } return Promise.resolve(); }
+function writeSyncBackup(source, data) {
+  try { localStorage.setItem(SYNC_BACKUP_KEY, JSON.stringify({ app: 'mes-vencido-finanzas', source, savedAt: new Date().toISOString(), data })); } catch (e) {}
+}
+/** Sube el state completo (upsert). */
+async function pushTask() {
+  if (!cloud.client || !cloud.user) return;
+  if (!navigator.onLine) { setStatus('offline'); return; }
+  if (!syncMeta.localUpdatedAt) syncMeta.localUpdatedAt = new Date().toISOString();
+  const ts = syncMeta.localUpdatedAt;
+  setStatus('syncing');
+  const payload = JSON.parse(JSON.stringify(state));
+  const { error } = await cloud.client.from('user_state').upsert({ user_id: cloud.user.id, data: payload, updated_at: ts }, { onConflict: 'user_id' });
+  if (error) throw error;
+  syncMeta.cloudUpdatedAt = ts;
+  syncMeta.lastSyncedAt = new Date().toISOString();
+  syncMeta.userId = cloud.user.id;
+  if (syncMeta.localUpdatedAt === ts) syncMeta.dirty = false;
+  saveSyncMeta();
+  if (syncMeta.dirty) schedulePush(); else setStatus('synced');
+}
+/** Reemplaza los datos locales por los de la nube. */
+function applyCloud(row, backupLocal) {
+  if (backupLocal && !isEmptyState(state)) writeSyncBackup('este dispositivo', state);
+  state = sanitize(row.data);
+  _entries = null;
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+  syncMeta.localUpdatedAt = row.updated_at;
+  syncMeta.cloudUpdatedAt = row.updated_at;
+  syncMeta.lastSyncedAt = new Date().toISOString();
+  syncMeta.dirty = false;
+  syncMeta.userId = cloud.user.id;
+  saveSyncMeta();
+  if (ui.filterMethod !== 'all' && ui.filterMethod !== 'cash' && !cardById(ui.filterMethod)) ui.filterMethod = 'all';
+  render();
+  toast('Datos actualizados desde la nube');
+}
+/** Compara nube vs. local y decide si bajar, subir o nada. */
+async function reconcileTask() {
+  if (!cloud.client || !cloud.user) return;
+  if (!navigator.onLine) { setStatus('offline'); return; }
+  setStatus('syncing');
+  const uid = cloud.user.id;
+  const { data: row, error } = await cloud.client.from('user_state').select('data, updated_at').eq('user_id', uid).maybeSingle();
+  if (error) throw error;
+  if (!cloud.user || cloud.user.id !== uid) return;
+  if (!row) { await pushTask(); toast('Nube inicializada con los datos de este dispositivo'); return; }  // primera vez: subir lo local
+  const cloudState = sanitize(row.data);
+  const cloudTs = Date.parse(row.updated_at) || 0;
+  const localTs = Date.parse(syncMeta.localUpdatedAt) || 0;
+  const firstLink = syncMeta.userId !== uid;
+  if (isEmptyState(state) && !isEmptyState(cloudState)) { applyCloud(row, false); setStatus('synced'); return; }
+  if (firstLink) {
+    if (JSON.stringify(cloudState) === JSON.stringify(sanitize(state))) {
+      syncMeta.userId = uid; syncMeta.cloudUpdatedAt = row.updated_at; syncMeta.localUpdatedAt = syncMeta.localUpdatedAt || row.updated_at;
+      syncMeta.dirty = false; syncMeta.lastSyncedAt = new Date().toISOString(); saveSyncMeta(); setStatus('synced'); return;
+    }
+    if (isEmptyState(cloudState)) { syncMeta.dirty = true; await pushTask(); return; }
+    const choice = await chooseSyncSource(cloudState, row.updated_at);
+    if (!cloud.user || cloud.user.id !== uid) return;
+    if (choice === 'cloud') { applyCloud(row, true); setStatus('synced'); }
+    else {
+      writeSyncBackup('nube', cloudState);
+      syncMeta.localUpdatedAt = new Date().toISOString(); syncMeta.dirty = true; saveSyncMeta();
+      await pushTask(); toast('Se subieron los datos de este dispositivo');
+    }
+    return;
+  }
+  if (cloudTs > localTs) { applyCloud(row, !!syncMeta.dirty); setStatus('synced'); return; }  // nube más reciente
+  if (syncMeta.dirty || localTs > cloudTs) { syncMeta.dirty = true; await pushTask(); return; }
+  syncMeta.lastSyncedAt = new Date().toISOString(); syncMeta.cloudUpdatedAt = row.updated_at; saveSyncMeta();
+  setStatus('synced');
+}
+/** Primera conexión de este dispositivo con datos distintos en ambos lados: el usuario decide. */
+function chooseSyncSource(cloudState, cloudUpdatedAt) {
+  return new Promise(resolve => {
+    const root = $('#confirm-root');
+    root.innerHTML = `<div class="backdrop fixed inset-0 z-[60] grid place-items-center bg-black/70 p-6">
+      <div class="dialog w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
+        <div class="flex items-center gap-2 text-base font-semibold"><span class="text-sky-300"><i data-lucide="cloud"></i></span>¿Qué datos quieres conservar?</div>
+        <p class="mt-2 text-sm text-zinc-400">Este dispositivo y tu cuenta en la nube tienen datos distintos. Elige cuáles usar; los otros se guardan como copia de seguridad en este dispositivo.</p>
+        <div class="mt-4 space-y-2">
+          <button id="sync-cloud" class="press w-full rounded-2xl border border-sky-500/40 bg-sky-500/10 p-3 text-left">
+            <div class="text-sm font-semibold text-sky-200">Usar los datos de la nube</div>
+            <div class="text-[11px] text-zinc-400">${stateSummary(cloudState)} · actualizado ${fmtStamp(cloudUpdatedAt)}</div>
+          </button>
+          <button id="sync-local" class="press w-full rounded-2xl border border-zinc-700 bg-zinc-800/50 p-3 text-left">
+            <div class="text-sm font-semibold text-zinc-100">Subir los de este dispositivo</div>
+            <div class="text-[11px] text-zinc-400">${stateSummary(state)}${syncMeta.localUpdatedAt ? ' · modificado ' + fmtStamp(syncMeta.localUpdatedAt) : ''} · reemplaza lo de la nube</div>
+          </button>
+        </div>
+      </div></div>`;
+    icons();
+    $('#sync-cloud').onclick = () => { root.innerHTML = ''; resolve('cloud'); };
+    $('#sync-local').onclick = () => { root.innerHTML = ''; resolve('local'); };
+  });
+}
+function authMsg(err) {
+  const m = String((err && err.message) || '');
+  if (/invalid login credentials/i.test(m)) return 'Correo o contraseña incorrectos';
+  if (/email not confirmed/i.test(m)) return 'Confirma tu correo antes de iniciar sesión (revisa tu bandeja)';
+  if (/already registered|already exists/i.test(m)) return 'Ese correo ya tiene cuenta: inicia sesión';
+  if (/password.*(6|characters|short)/i.test(m)) return 'La contraseña debe tener al menos 6 caracteres';
+  if (/rate limit|too many/i.test(m)) return 'Demasiados intentos. Espera un momento e inténtalo de nuevo';
+  if (/fetch|network/i.test(m)) return 'Sin conexión con Supabase';
+  return m || 'No se pudo completar la operación';
+}
+function readCreds() {
+  const em = $('#cloud-email'), pw = $('#cloud-pw');
+  const email = (em ? em.value : '').trim();
+  const password = pw ? pw.value : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { shake(em); toast('Escribe un correo válido', 'error'); return null; }
+  if (password.length < 6) { shake(pw); toast('La contraseña debe tener al menos 6 caracteres', 'error'); return null; }
+  return { email, password };
+}
+async function cloudAuth(kind) {
+  if (!cloud.client) { toast('La nube no está disponible ahora. La app sigue en modo local.', 'error'); return; }
+  const creds = readCreds(); if (!creds) return;
+  if (!navigator.onLine) { toast('Sin conexión a internet', 'error'); return; }
+  cloud.authBusy = true; renderCloudBox();
+  try {
+    if (kind === 'login') {
+      const { error } = await cloud.client.auth.signInWithPassword(creds);
+      if (error) throw error;
+      toast('Sesión iniciada · sincronizando…');
+    } else {
+      const opts = location.protocol.startsWith('http') ? { emailRedirectTo: location.origin + location.pathname } : undefined;
+      const { data, error } = await cloud.client.auth.signUp({ ...creds, options: opts });
+      if (error) throw error;
+      if (data && data.session) toast('Cuenta creada · sincronizando…');
+      else if (data && data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) toast('Ese correo ya tiene cuenta: inicia sesión', 'error');
+      else toast('Cuenta creada. Revisa tu correo para confirmarla y luego inicia sesión.');
+    }
+  } catch (e) { toast(authMsg(e), 'error'); }
+  finally {
+    cloud.authBusy = false;
+    const pw = $('#cloud-pw'); if (pw) pw.value = '';   // la contraseña nunca se guarda
+    renderCloudBox();
+  }
+}
+function renderCloudBox() {
+  const box = $('#cloud-box'); if (!box) return;
+  const prevEmail = $('#cloud-email') ? $('#cloud-email').value : '';
+  const head = `<div class="flex items-center gap-2 text-sm font-semibold text-zinc-100"><span class="text-lg text-sky-300"><i data-lucide="cloud"></i></span>Sincronización en la nube (Supabase)</div>`;
+  let body;
+  if (cloud.lib === 'loading' || cloud.lib === 'idle') {
+    body = `<p class="mt-2 flex items-center gap-2 text-xs text-zinc-400"><span class="spin inline-block"><i data-lucide="loader-circle"></i></span>Conectando con la nube…</p>`;
+  } else if (cloud.lib === 'failed') {
+    body = `<p class="mt-2 text-xs text-zinc-400">No se pudo conectar con Supabase (sin internet o servicio no disponible). La app sigue funcionando normalmente en modo local.</p>
+      <button data-act="cloudRetry" class="press mt-3 w-full rounded-xl bg-zinc-800 py-2.5 text-sm text-zinc-200">Reintentar conexión</button>`;
+  } else if (!cloud.user) {
+    body = `<p class="mt-1.5 text-[11px] leading-snug text-zinc-400">Inicia sesión para tener los mismos datos en tu computador y tu celular. Sin sesión, todo sigue guardado solo en este dispositivo.</p>
+      <form id="cloud-form" class="mt-3 space-y-2" autocomplete="on">
+        <input id="cloud-email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" placeholder="Correo" class="${inputCls}" value="${esc(prevEmail)}">
+        <input id="cloud-pw" type="password" autocomplete="current-password" placeholder="Contraseña (mín. 6 caracteres)" class="${inputCls}">
+        <div class="grid grid-cols-2 gap-2 pt-1">
+          <button type="submit" ${cloud.authBusy ? 'disabled' : ''} class="press rounded-xl bg-sky-500 py-2.5 text-sm font-semibold text-zinc-950 disabled:opacity-50">${cloud.authBusy ? 'Un momento…' : 'Iniciar sesión'}</button>
+          <button type="button" data-act="cloudSignup" ${cloud.authBusy ? 'disabled' : ''} class="press rounded-xl border border-zinc-700 py-2.5 text-sm font-medium text-zinc-200 disabled:opacity-50">Crear cuenta</button>
+        </div>
+      </form>`;
+  } else {
+    const st = cloud.status;
+    const pill = { synced: 'bg-emerald-500/15 text-emerald-300', pending: 'bg-amber-500/15 text-amber-300', syncing: 'bg-amber-500/15 text-amber-300', offline: 'bg-zinc-700/60 text-zinc-300', error: 'bg-rose-500/15 text-rose-300', local: 'bg-zinc-700/60 text-zinc-300' }[st] || '';
+    const dotc = { synced: 'bg-emerald-400', pending: 'bg-amber-400', syncing: 'bg-amber-400', offline: 'bg-zinc-500', error: 'bg-rose-500' }[st] || 'bg-zinc-500';
+    body = `<div class="mt-3 flex items-center justify-between gap-2">
+        <div class="min-w-0"><div class="text-[11px] text-zinc-500">Conectado como</div><div class="truncate text-sm text-zinc-100">${esc(cloud.user.email || '')}</div></div>
+        <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${pill}"><span class="h-2 w-2 rounded-full ${dotc}"></span>${statusLabel(st)}</span>
+      </div>
+      <div class="mt-1.5 text-[11px] text-zinc-500">Última sincronización: ${syncMeta.lastSyncedAt ? fmtStamp(syncMeta.lastSyncedAt) : '—'}</div>
+      ${st === 'error' && cloud.error ? `<div class="mt-2 rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">${esc(cloud.error)}</div>` : ''}
+      <div class="mt-3 grid grid-cols-2 gap-2">
+        <button data-act="cloudSync" class="press flex items-center justify-center gap-1.5 rounded-xl bg-sky-500 py-2.5 text-sm font-semibold text-zinc-950"><i data-lucide="refresh-cw"></i>Sincronizar ahora</button>
+        <button data-act="cloudLogout" class="press rounded-xl border border-zinc-700 py-2.5 text-sm text-zinc-200">Cerrar sesión</button>
+      </div>`;
+  }
+  let backupLink = '';
+  try { if (localStorage.getItem(SYNC_BACKUP_KEY)) backupLink = `<button data-act="cloudBackupDl" class="press mt-2 w-full text-center text-[11px] text-zinc-500 underline underline-offset-2">Descargar copia de lo reemplazado en la última sincronización</button>`; } catch (e) {}
+  box.innerHTML = `<section class="rounded-2xl border border-sky-500/25 bg-sky-500/[.06] p-3.5">${head}${body}${backupLink}</section>`;
+  const form = $('#cloud-form');
+  if (form) form.addEventListener('submit', e => { e.preventDefault(); cloudAuth('login'); });
+  icons();
+}
+
+/* =========================================================
    ACCIONES / EVENTOS
    ========================================================= */
 const actions = {
@@ -2489,6 +2765,22 @@ const actions = {
   exportExcel,
   backupJson,
   importPdf() { $('#pdf-file').click(); },
+  cloudSignup() { cloudAuth('signup'); },
+  cloudRetry() { cloud.lib = 'idle'; initCloud(); },
+  cloudSync() { if (!navigator.onLine) { setStatus('offline'); toast('Sin conexión a internet', 'error'); return; } syncNow().then(() => { if (cloud.status === 'synced') toast('Sincronizado'); }); },
+  async cloudLogout() {
+    if (!(await confirmDialog('Cerrar sesión', 'Tus datos siguen guardados en este dispositivo, pero dejarán de sincronizarse hasta que vuelvas a iniciar sesión.', 'Cerrar sesión'))) return;
+    try { await flushPush(); } catch (e) {}
+    try { await cloud.client.auth.signOut(); } catch (e) {}
+    cloud.user = null; setStatus('local'); toast('Sesión cerrada');
+  },
+  cloudBackupDl() {
+    try {
+      const raw = localStorage.getItem(SYNC_BACKUP_KEY); if (!raw) return;
+      const b = JSON.parse(raw);
+      downloadBlob(new Blob([JSON.stringify({ app: 'mes-vencido-finanzas', exportedAt: b.savedAt, source: b.source, data: b.data }, null, 2)], { type: 'application/json' }), `copia_previa_sync_${(b.savedAt || '').slice(0, 10)}.json`);
+    } catch (e) { toast('No se pudo descargar la copia', 'error'); }
+  },
   impAll() { imp.rows.forEach(r => { r.checked = true; r.touched = true; }); renderImpRows(); },
   impNone() { imp.rows.forEach(r => { r.checked = false; r.touched = true; }); renderImpRows(); },
   impReserveAll() { const all = imp.rows.every(r => r.reserveNow); imp.rows.forEach(r => { r.reserveNow = !all; }); renderImpRows(); toast(all ? 'Ninguno marcado para apartar' : 'Todos marcados para apartar'); },
@@ -2524,7 +2816,7 @@ const actions = {
     state = buildSample(); save(); ui.ym = todayYM(); ui.tab = 'resumen'; closeSheet(); render(true); toast('Datos de ejemplo cargados');
   },
   async resetAll() {
-    if (!(await confirmDialog('Reiniciar en cero', 'Se borrarán TODOS los datos de este dispositivo: movimientos, tarjetas, días trabajados y ajustes.', 'Borrar todo', true))) return;
+    if (!(await confirmDialog('Reiniciar en cero', `Se borrarán TODOS los datos de este dispositivo: movimientos, tarjetas, días trabajados y ajustes.${cloud.user ? ' <b>Como tienes la sincronización activa, también se borrarán en la nube y en tus otros dispositivos.</b>' : ''}`, 'Borrar todo', true))) return;
     state = defaultState(); save(); ui.ym = todayYM(); ui.filterMethod = 'all'; ui.filterType = 'all'; closeSheet(); render(true); toast('Datos reiniciados');
   },
 };
@@ -2559,10 +2851,20 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target && (e.target.id === 'rate-input' || e.target.id === 'ded-input')) e.target.blur();
 });
 // Refresca días restantes si la app queda abierta y cambia el día
-document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
-window.addEventListener('storage', e => { if (e.key === STORAGE_KEY) { state = load(); _entries = null; render(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { flushPush(); return; }   // al salir, sube lo pendiente
+  render();
+  syncNow();                                      // al volver, busca cambios en la nube
+});
+window.addEventListener('online', () => { if (cloud.lib === 'failed') { cloud.lib = 'idle'; initCloud(); } else syncNow(); });
+window.addEventListener('offline', () => { if (cloud.user) setStatus('offline'); });
+window.addEventListener('storage', e => {
+  if (e.key === STORAGE_KEY) { state = load(); _entries = null; render(); }
+  if (e.key === SYNC_META_KEY) syncMeta = loadSyncMeta();
+});
 
 render(true);
+initCloud();   // no bloquea: si falla, la app sigue en modo local
 </script>
 </body>
 </html>

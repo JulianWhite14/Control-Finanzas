@@ -100,7 +100,7 @@
   <main id="view" class="px-4" style="padding-top: calc(env(safe-area-inset-top) + 4.75rem); padding-bottom: calc(env(safe-area-inset-bottom) + 8rem);"></main>
 
   <!-- Botón flotante -->
-  <button data-act="newTx" aria-label="Nuevo movimiento"
+  <button id="fab" data-act="newTx" aria-label="Nuevo movimiento"
     class="press fixed z-30 grid h-14 w-14 place-items-center rounded-2xl bg-emerald-500 text-3xl text-zinc-950 shadow-lg shadow-emerald-500/30 hover:bg-emerald-400"
     style="right: max(1rem, calc((100vw - 28rem) / 2 + 1rem)); bottom: calc(env(safe-area-inset-bottom) + 5.4rem);">
     <i data-lucide="plus"></i>
@@ -108,10 +108,11 @@
 
   <!-- Navegación inferior -->
   <nav class="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-md border-t border-zinc-800/70 bg-zinc-950/90 backdrop-blur-xl" style="padding-bottom: env(safe-area-inset-bottom)">
-    <div class="grid h-16 grid-cols-4">
+    <div class="grid h-16 grid-cols-5">
       <button data-act="tab" data-tab="resumen" class="nav-btn press flex flex-col items-center justify-center gap-1 text-zinc-500"><span class="text-xl"><i data-lucide="layout-dashboard"></i></span><span class="text-[11px] font-medium">Resumen</span></button>
       <button data-act="tab" data-tab="movs" class="nav-btn press flex flex-col items-center justify-center gap-1 text-zinc-500"><span class="text-xl"><i data-lucide="arrow-left-right"></i></span><span class="text-[11px] font-medium">Movimientos</span></button>
       <button data-act="tab" data-tab="tarjetas" class="nav-btn press flex flex-col items-center justify-center gap-1 text-zinc-500"><span class="text-xl"><i data-lucide="credit-card"></i></span><span class="text-[11px] font-medium">Tarjetas</span></button>
+      <button data-act="tab" data-tab="cajitas" class="nav-btn press flex flex-col items-center justify-center gap-1 text-zinc-500"><span class="text-xl"><i data-lucide="piggy-bank"></i></span><span class="text-[11px] font-medium">Cajitas</span></button>
       <button data-act="tab" data-tab="dias" class="nav-btn press flex flex-col items-center justify-center gap-1 text-zinc-500"><span class="text-xl"><i data-lucide="calendar-days"></i></span><span class="text-[11px] font-medium">Días Trab.</span></button>
     </div>
   </nav>
@@ -156,6 +157,12 @@ const INCOME_CATS = [
   { id: 'Otros',         icon: 'package',     color: '#94a3b8' },
 ];
 const CARD_COLORS = ['#8b5cf6','#f59e0b','#ec4899','#3b82f6','#14b8a6','#ef4444','#6366f1','#84cc16'];
+const BOX_COLORS = ['#10b981','#38bdf8','#a78bfa','#f59e0b','#f472b6','#f97316','#14b8a6','#eab308'];
+const BOX_EMOJIS = ['💰','🆘','✈️','🏠','🎁','🚗','🎓','🩺','🎉','💻','🐶','💍'];
+const SPECIAL_CATS = [
+  { id: 'Guardado en cajitas', icon: 'piggy-bank', color: '#10b981' },
+  { id: 'Pagos de préstamos',  icon: 'hand-coins', color: '#f59e0b' },
+];
 
 /* =========================================================
    UTILIDADES
@@ -242,6 +249,9 @@ function defaultState() {
     fixed: [],       // {id,description,amount,category,method,day}
     cardDates: {},   // 'YYYY-MM': { cardId: {cutDay,dueDay} }  (ajustes por mes)
     cardSaved: {},   // 'YYYY-MM': { cardId: monto }  (dinero ya guardado aparte para ese pago)
+    boxes: [],       // cajitas propias: {id,name,emoji,color,goal,archived,moves:[{id,type:'in'|'out',amount,date,note,affects,loanId?,payId?}]}
+    cardBoxMoves: [],// movimientos de las cajitas de tarjeta: {id,cardId,type,amount,date,note,affects,forYm,parts:[{ym,amount}],loanId?}
+    loans: [],       // préstamos: {id,source:'box'|'cardBox'|'person',boxId,cardId,lender,amount,date,due,note,received,payments:[{id,amount,date,affects,forYm?}]}
   };
 }
 /** Categoría de gasto válida; las eliminadas o desconocidas pasan a 'Otros'. */
@@ -334,6 +344,41 @@ function sanitize(o) {
       if (Object.keys(out).length) d.cardDates[k] = out;
     }
   }
+  const cleanMove = m => ({
+    id: String(m.id || uid()), type: m.type === 'out' ? 'out' : 'in', amount: num(m.amount), date: m.date,
+    note: String(m.note || '').slice(0, 60), affects: m.affects !== false,
+    ...(m.loanId ? { loanId: String(m.loanId) } : {}), ...(m.payId ? { payId: String(m.payId) } : {}),
+  });
+  const okMove = m => m && num(m.amount) > 0 && isValidDate(m.date);
+  if (Array.isArray(o.boxes)) {
+    d.boxes = o.boxes.filter(b => b && b.id).map(b => ({
+      id: String(b.id), name: String(b.name || 'Cajita').trim().slice(0, 30) || 'Cajita',
+      emoji: typeof b.emoji === 'string' && b.emoji.trim() ? b.emoji.trim().slice(0, 4) : '💰',
+      color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : BOX_COLORS[0],
+      goal: Math.max(0, num(b.goal)), archived: b.archived === true, createdAt: num(b.createdAt) || Date.now(),
+      moves: (Array.isArray(b.moves) ? b.moves : []).filter(okMove).map(cleanMove),
+    }));
+  }
+  if (Array.isArray(o.cardBoxMoves)) {
+    d.cardBoxMoves = o.cardBoxMoves.filter(m => okMove(m) && cardIds.has(String(m.cardId))).map(m => ({
+      ...cleanMove(m), cardId: String(m.cardId), forYm: isValidYM(m.forYm) ? m.forYm : '',
+      parts: (Array.isArray(m.parts) ? m.parts : []).filter(x => x && isValidYM(x.ym) && num(x.amount) > 0).map(x => ({ ym: x.ym, amount: num(x.amount) })),
+    }));
+  }
+  const boxIds = new Set(d.boxes.map(b => b.id));
+  if (Array.isArray(o.loans)) {
+    d.loans = o.loans.filter(l => l && num(l.amount) > 0 && isValidDate(l.date)).map(l => {
+      const source = l.source === 'box' && boxIds.has(String(l.boxId)) ? 'box' : l.source === 'cardBox' && cardIds.has(String(l.cardId)) ? 'cardBox' : 'person';
+      return {
+        id: String(l.id || uid()), source, boxId: source === 'box' ? String(l.boxId) : '', cardId: source === 'cardBox' ? String(l.cardId) : '',
+        lender: String(l.lender || '').slice(0, 40), amount: num(l.amount), date: l.date, due: isValidDate(l.due) ? l.due : '',
+        note: String(l.note || '').slice(0, 60), received: l.received !== false, createdAt: num(l.createdAt) || Date.now(),
+        payments: (Array.isArray(l.payments) ? l.payments : []).filter(okMove).map(p => ({
+          id: String(p.id || uid()), amount: num(p.amount), date: p.date, affects: p.affects !== false, ...(isValidYM(p.forYm) ? { forYm: p.forYm } : {}),
+        })),
+      };
+    });
+  }
   if (Array.isArray(o.fixed)) {
     d.fixed = o.fixed.filter(f => f && num(f.amount) > 0).map(f => ({
       id: String(f.id || uid()),
@@ -366,7 +411,7 @@ function save() {
   schedulePush();
 }
 
-const ui = { tab: 'resumen', ym: todayYM(), filterType: 'all', filterMethod: 'all', brush: 'full', openCards: {} };
+const ui = { tab: 'resumen', ym: todayYM(), filterType: 'all', filterMethod: 'all', brush: 'full', openCards: {}, boxSeg: 'boxes' };
 
 /* =========================================================
    LÓGICA FINANCIERA
@@ -378,7 +423,7 @@ const isPaid = (ym, cid) => !!(state.cardPaid[ym] && state.cardPaid[ym][cid]);
 const txOfMonth = ym => state.transactions.filter(t => t.date.slice(0, 7) === ym);
 function catInfo(name, type) {
   const list = type === 'income' ? INCOME_CATS.concat(EXPENSE_CATS) : EXPENSE_CATS.concat(INCOME_CATS);
-  return list.find(c => c.id === name) || EXPENSE_CATS[EXPENSE_CATS.length - 1];
+  return list.find(c => c.id === name) || SPECIAL_CATS.find(c => c.id === name) || EXPENSE_CATS[EXPENSE_CATS.length - 1];
 }
 
 /** Valor heredado: el último mes <= ym que lo definió; si no hay, el primero que exista; si no, fallback. */
@@ -522,8 +567,16 @@ function monthCalc(ym, excludeId) {
   const honorExpected = prevWork.net;                  // lo que me deben pagar en ym por lo trabajado en prevYm
   const honor = prevPaid ? honorExpected : 0;          // solo suma si ya marqué que me pagaron
   const honorPending = prevPaid ? 0 : honorExpected;
-  const disp = roundM(honor + initial + extra);
-  const spent = roundM(cash + reservedNow + committedUncovered);
+  // Cajitas y préstamos que tocan el saldo de este mes
+  const inYm = dt => dt.slice(0, 7) === ym;
+  let boxIn = 0, boxOut = 0, loanPay = 0;
+  for (const b of state.boxes) for (const m of b.moves) if (m.affects && !m.loanId && inYm(m.date)) { if (m.type === 'in') boxIn += m.amount; else boxOut += m.amount; }
+  for (const m of state.cardBoxMoves) if (m.affects && !m.loanId && inYm(m.date)) { if (m.type === 'in') boxIn += m.amount; else boxOut += m.amount; }
+  for (const l of state.loans) for (const p of l.payments) if (p.affects && inYm(p.date)) loanPay += p.amount;
+  const loanIn = roundM(sum(state.loans.filter(l => l.received && inYm(l.date)), l => l.amount));
+  boxIn = roundM(boxIn); boxOut = roundM(boxOut); loanPay = roundM(loanPay);
+  const disp = roundM(honor + initial + extra + boxOut + loanIn);
+  const spent = roundM(cash + reservedNow + committedUncovered + boxIn + loanPay);
   const free = roundM(disp - spent);
   const pct = disp > 0 ? (spent / disp) * 100 : (spent > 0 ? 100 : 0);
   const t = todayStr(), tym = t.slice(0, 7);
@@ -531,7 +584,7 @@ function monthCalc(ym, excludeId) {
   if (ym === tym) daysLeft = dim(ym) - Number(t.slice(8)) + 1;
   else if (ym > tym) daysLeft = dim(ym);
   const daily = daysLeft > 0 && free > 0 ? free / daysLeft : 0;
-  return { ym, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
+  return { ym, boxIn, boxOut, loanIn, loanPay, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
 }
 
 function cardMonthInfo(card, ym) {
@@ -559,6 +612,53 @@ function savedPendingFor(cardId) {
   return roundM(t);
 }
 
+/* ---------- Cajitas y préstamos ---------- */
+const boxById = id => state.boxes.find(b => b.id === id);
+const activeBoxes = () => state.boxes.filter(b => !b.archived);
+const boxBalance = b => roundM(sum(b.moves, m => (m.type === 'in' ? m.amount : -m.amount)));
+/** Próximo mes con pago pendiente de la tarjeta (o el actual). */
+function nextPayYM(card) {
+  const t = todayYM();
+  for (let k = 0; k < 13; k++) { const ym = ymAdd(t, k), i = cardMonthInfo(card, ym); if (i.due > 0 && !i.paid) return ym; }
+  return t;
+}
+/** La cajita de una tarjeta es lo que ya está apartado para ella: compras apartadas + "Ya guardado", en pagos sin pagar. */
+function cardBoxInfo(card) {
+  const balance = cardMonthInfo(card, todayYM()).reservedPending, manual = savedPendingFor(card.id);
+  return { balance, manual, reserved: roundM(Math.max(0, balance - manual)), next: nextPayYM(card) };
+}
+function addCardSaved(cardId, ym, delta) { setCardSaved(cardId, ym, Math.max(0, roundM(num(state.cardSaved[ym] && state.cardSaved[ym][cardId]) + delta))); }
+/** Saca dinero de lo "Ya guardado" de una tarjeta (de los pagos más lejanos primero) y devuelve de dónde salió. */
+function takeFromCardSaved(cardId, amount) {
+  const months = Object.keys(state.cardSaved).filter(k => num(state.cardSaved[k][cardId]) > 0 && !isPaid(k, cardId)).sort().reverse();
+  let left = roundM(amount); const parts = [];
+  for (const ym of months) {
+    if (left <= 0) break;
+    const take = Math.min(num(state.cardSaved[ym][cardId]), left);
+    addCardSaved(cardId, ym, -take); parts.push({ ym, amount: take }); left = roundM(left - take);
+  }
+  return parts;
+}
+function loanInfo(l) {
+  const paid = roundM(sum(l.payments, p => p.amount)), left = Math.max(0, roundM(l.amount - paid));
+  const days = l.due ? dayDiff(todayStr(), l.due) : null;
+  return { paid, left, done: left === 0, days, pct: l.amount > 0 ? Math.min(100, paid / l.amount * 100) : 0 };
+}
+function loanSource(l) {
+  if (l.source === 'box') { const b = boxById(l.boxId); return { icon: b ? b.emoji : '💰', name: b ? 'Cajita ' + b.name : 'Cajita', color: b ? b.color : '#10b981', own: true }; }
+  if (l.source === 'cardBox') { const c = cardById(l.cardId); return { icon: '💳', name: c ? 'Cajita ' + c.name : 'Cajita de tarjeta', color: c ? c.color : '#8b5cf6', own: true }; }
+  return { icon: '👤', name: l.lender || 'Persona', color: '#f59e0b', own: false };
+}
+function loanBadge(info) {
+  const base = 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap';
+  if (info.done) return `<span class="${base} bg-emerald-500/15 text-emerald-300"><i data-lucide="circle-check"></i>Pagado</span>`;
+  if (info.days === null) return `<span class="${base} bg-zinc-800 text-zinc-400">Sin fecha límite</span>`;
+  if (info.days < 0) return `<span class="${base} bg-rose-500/15 text-rose-300"><i data-lucide="triangle-alert"></i>Venció hace ${-info.days} d</span>`;
+  if (info.days === 0) return `<span class="${base} bg-rose-500/15 text-rose-300"><i data-lucide="alarm-clock"></i>Vence hoy</span>`;
+  if (info.days <= 7) return `<span class="${base} bg-amber-500/15 text-amber-300"><i data-lucide="clock"></i>Faltan ${info.days} d</span>`;
+  return `<span class="${base} bg-zinc-800 text-zinc-300"><i data-lucide="clock"></i>Faltan ${info.days} d</span>`;
+}
+
 /* =========================================================
    RENDER PRINCIPAL
    ========================================================= */
@@ -579,7 +679,8 @@ function doRender(animate) {
     b.classList.toggle('text-emerald-400', on);
     b.classList.toggle('text-zinc-500', !on);
   });
-  const views = { resumen: viewResumen, movs: viewMovs, tarjetas: viewTarjetas, dias: viewDias };
+  const views = { resumen: viewResumen, movs: viewMovs, tarjetas: viewTarjetas, cajitas: viewCajitas, dias: viewDias };
+  $('#fab').setAttribute('aria-label', ui.tab === 'cajitas' ? (ui.boxSeg === 'loans' ? 'Nuevo préstamo' : 'Nueva cajita') : 'Nuevo movimiento');
   const view = $('#view');
   view.innerHTML = `<div class="space-y-4 ${animate ? 'stagger' : ''}">${views[ui.tab]()}</div>`;
   icons();
@@ -677,12 +778,16 @@ function viewResumen() {
       ${row('+', 'Saldo inicial manual', 'Útil en tu primer mes', fmt(c.initial), 'text-emerald-400',
         ` <button data-act="editInitial" class="press ml-1 rounded-md bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300"><i data-lucide="pencil" class="inline"></i></button>`)}
       ${row('+', 'Ingresos extra', '', fmt(c.extra), 'text-emerald-400')}
+      ${c.boxOut ? row('+', 'Sacado de cajitas', 'Pasado a tu saldo este mes', fmt(c.boxOut), 'text-emerald-400') : ''}
+      ${c.loanIn ? row('+', 'Préstamos recibidos', 'De tus cajitas o de otras personas', fmt(c.loanIn), 'text-emerald-400') : ''}
       ${row('=', '<b>Disponible del mes</b>', '', fmt(c.disp), 'text-zinc-50 font-semibold')}
       ${row('−', 'Gastos efectivo/débito', '', fmt(c.cash), 'text-rose-400')}
       ${row('−', 'Apartado tarjetas (compras de este mes)', 'Compras con tarjeta marcadas para apartar', fmt(c.reservedNow), 'text-violet-400')}
       ${row('−', 'Cuotas de tarjeta sin cubrir', c.committed > 0
         ? `Vencen ${fmt(c.committed)} · ya cubierto: ${fmt(c.committedReserved)} por compras apartadas${c.manualApplied > 0 ? ` + ${fmt(c.manualApplied)} por apartado previo guardado` : ''} (no se restan otra vez)`
         : 'No vencen cuotas este mes', fmt(c.committedUncovered), 'text-violet-400')}
+      ${c.boxIn ? row('−', 'Guardado en cajitas', 'Salió de tu saldo este mes', fmt(c.boxIn), 'text-sky-400') : ''}
+      ${c.loanPay ? row('−', 'Pagos de préstamos', 'Abonos hechos este mes', fmt(c.loanPay), 'text-amber-300') : ''}
       ${row('=', '<b>Saldo real libre</b>', '', fmt(c.free), freeCls + ' font-semibold')}
     </div>`);
 
@@ -708,6 +813,8 @@ function viewResumen() {
   for (const t of c.cashTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
   for (const t of c.reservedTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
   for (const [cat, v] of Object.entries(c.uncoveredByCat)) if (v > 0.005) byCat[cat] = (byCat[cat] || 0) + v;
+  if (c.boxIn) byCat['Guardado en cajitas'] = c.boxIn;
+  if (c.loanPay) byCat['Pagos de préstamos'] = c.loanPay;
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const maxCat = cats.length ? cats[0][1] : 0;
   const catHtml = cats.length ? cats.map(([name, val]) => {
@@ -736,7 +843,14 @@ function viewResumen() {
   }
 
   setTimeout(animateBars, 30);
-  return hero + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + breakdown + proj + cardsHtml + catSection;
+  const boxTotal = roundM(sum(activeBoxes(), boxBalance) + sum(state.cards, cd => cardBoxInfo(cd).balance));
+  const owed = roundM(sum(state.loans, l => loanInfo(l).left)), activeLoans = state.loans.filter(l => !loanInfo(l).done).length;
+  const boxesCard = boxTotal || owed || state.boxes.length || state.loans.length ? `
+  <div class="grid grid-cols-2 gap-3">
+    <button data-act="boxSeg" data-v="boxes" class="press rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-3.5 text-left"><div class="flex items-center gap-1.5 text-xs text-zinc-400"><span class="text-sky-400"><i data-lucide="piggy-bank"></i></span>En cajitas</div><div class="num mt-1 text-lg font-semibold text-sky-300">${fmt(boxTotal)}</div><div class="mt-0.5 text-[11px] text-zinc-500">Incluye las de tarjetas</div></button>
+    <button data-act="boxSeg" data-v="loans" class="press rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-3.5 text-left"><div class="flex items-center gap-1.5 text-xs text-zinc-400"><span class="text-amber-300"><i data-lucide="hand-coins"></i></span>Debes en préstamos</div><div class="num mt-1 text-lg font-semibold ${owed ? 'text-amber-300' : 'text-zinc-300'}">${fmt(owed)}</div><div class="mt-0.5 text-[11px] text-zinc-500">${activeLoans} activo${activeLoans === 1 ? '' : 's'}</div></button>
+  </div>` : '';
+  return hero + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + boxesCard + breakdown + proj + cardsHtml + catSection;
 }
 function animateBars() { $$('.bar-fill[data-w]').forEach(el => { el.style.width = clamp(num(el.dataset.w), 0, 100) + '%'; }); }
 function fmtUnits(w) {
@@ -946,6 +1060,114 @@ function viewTarjetas() {
   setTimeout(animateBars, 30);
   const importBtn = `<button data-act="importPdf" class="press flex w-full items-center justify-center gap-2 rounded-2xl border border-violet-500/30 bg-violet-500/10 py-3 text-sm font-medium text-violet-200"><i data-lucide="file-up"></i>Importar extracto PDF</button>`;
   return head + importBtn + cards + `<button data-act="newCard" class="press flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-zinc-700 py-3.5 text-sm font-medium text-zinc-300"><i data-lucide="plus"></i>Agregar tarjeta</button>`;
+}
+
+/* ---------------- CAJITAS Y PRÉSTAMOS ---------------- */
+function viewCajitas() {
+  const seg = ui.boxSeg === 'loans' ? 'loans' : 'boxes';
+  const active = state.loans.filter(l => !loanInfo(l).done).length;
+  const segBtn = (v, label, icon, count) => `<button data-act="boxSeg" data-v="${v}" class="press flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2 text-sm font-semibold ${seg === v ? 'bg-zinc-700 text-white' : 'text-zinc-400'}"><i data-lucide="${icon}"></i>${label}${count ? ` <span class="rounded-full bg-amber-500/20 px-1.5 text-[11px] text-amber-300">${count}</span>` : ''}</button>`;
+  setTimeout(animateBars, 30);
+  return `<div class="flex gap-1 rounded-2xl bg-zinc-800/60 p-1">${segBtn('boxes', 'Cajitas', 'piggy-bank')}${segBtn('loans', 'Préstamos', 'hand-coins', active)}</div>` + (seg === 'loans' ? viewLoans() : viewBoxes());
+}
+function viewBoxes() {
+  const own = activeBoxes().map(b => ({ b, bal: boxBalance(b) }));
+  const cards = state.cards.map(c => ({ c, i: cardBoxInfo(c) }));
+  const ownTotal = roundM(sum(own, x => x.bal)), cardTotal = roundM(sum(cards, x => x.i.balance));
+  const lent = roundM(sum(state.loans.filter(l => l.source !== 'person'), l => loanInfo(l).left));
+  const hero = `<section class="rounded-3xl border border-zinc-800 p-5" style="background: radial-gradient(120% 100% at 100% 0%, rgba(56,189,248,.18), transparent 55%), linear-gradient(160deg,#18181b,#0c0c0e)">
+    <div class="text-xs font-medium uppercase tracking-wider text-zinc-400">Total en cajitas</div>
+    <div class="num mt-1 text-3xl font-bold tracking-tight text-sky-300">${fmt(ownTotal + cardTotal)}</div>
+    <div class="mt-3 grid grid-cols-2 gap-3 text-sm">
+      <div class="rounded-xl bg-zinc-900/70 p-2.5"><div class="text-[11px] text-zinc-500">Mis cajitas</div><div class="num font-semibold text-zinc-100">${fmt(ownTotal)}</div></div>
+      <div class="rounded-xl bg-zinc-900/70 p-2.5"><div class="text-[11px] text-zinc-500">Para tarjetas</div><div class="num font-semibold text-violet-300">${fmt(cardTotal)}</div></div>
+    </div>
+    ${lent > 0 ? `<button data-act="boxSeg" data-v="loans" class="press mt-3 flex w-full items-center gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-200 ring-1 ring-amber-500/20"><i data-lucide="hand-coins"></i><span>Te prestaste <b class="num">${fmt(lent)}</b> de tus cajitas y falta devolverlo</span></button>` : ''}
+  </section>`;
+  const actBtns = (kind, id, canOut) => `<div class="mt-3 grid grid-cols-2 gap-2">
+      <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="in" class="press flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500/15 py-2 text-sm font-medium text-emerald-300 ring-1 ring-emerald-500/25"><i data-lucide="arrow-down-to-line"></i>Guardar</button>
+      <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="out" ${canOut ? '' : 'disabled'} class="press flex items-center justify-center gap-1.5 rounded-xl bg-zinc-800 py-2 text-sm font-medium text-zinc-200 disabled:opacity-40"><i data-lucide="arrow-up-from-line"></i>Sacar</button>
+    </div>`;
+  const cardHtml = cards.length ? `<div>
+    <div class="mb-2 flex items-center justify-between px-1"><h3 class="text-sm font-semibold text-zinc-300">Para tus tarjetas</h3><span class="text-[11px] text-zinc-500">Una por tarjeta</span></div>
+    <div class="space-y-3">${cards.map(({ c, i }) => {
+      const nx = cardMonthInfo(c, i.next);
+      return `<div class="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+        <button data-act="boxDetail" data-kind="card" data-id="${c.id}" class="press flex w-full items-center gap-3 text-left">
+          <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl" style="background:${c.color}33;color:${c.color}"><i data-lucide="credit-card"></i></div>
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-sm font-semibold text-zinc-100">Cajita ${esc(c.name)}</div>
+            <div class="truncate text-[11px] text-zinc-500">${nx.due > 0 && !nx.paid ? `Pago de ${monthLabel(i.next, true)}: ${fmt(nx.due)} · ${nx.uncoveredDue > 0 ? `<span class="text-amber-300">falta ${fmt(nx.uncoveredDue)}</span>` : '<span class="text-emerald-300">cubierto</span>'}` : 'Sin pagos pendientes'}</div>
+          </div>
+          <div class="num shrink-0 text-lg font-bold text-zinc-50">${fmt(i.balance)}</div>
+        </button>
+        ${i.balance > 0 ? `<div class="mt-2 text-[11px] text-zinc-500">Compras apartadas ${fmt(i.reserved)} · Guardado a mano ${fmt(i.manual)}</div>` : ''}
+        ${actBtns('card', c.id, i.manual > 0)}
+      </div>`;
+    }).join('')}</div></div>` : '';
+  const ownHtml = `<div>
+    <div class="mb-2 flex items-center justify-between px-1"><h3 class="text-sm font-semibold text-zinc-300">Mis cajitas</h3>
+      <button data-act="newBox" class="press inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300"><i data-lucide="plus"></i>Nueva</button></div>
+    ${own.length ? `<div class="space-y-3">${own.map(({ b, bal }) => {
+      const pct = b.goal > 0 ? clamp(bal / b.goal * 100, 0, 100) : 0;
+      return `<div class="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+        <button data-act="boxDetail" data-kind="box" data-id="${b.id}" class="press flex w-full items-center gap-3 text-left">
+          <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl" style="background:${b.color}26">${esc(b.emoji)}</div>
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-sm font-semibold text-zinc-100">${esc(b.name)}</div>
+            <div class="truncate text-[11px] text-zinc-500">${b.goal > 0 ? `Meta ${fmt(b.goal)} · ${Math.round(pct)}%` : `${b.moves.length} movimiento${b.moves.length === 1 ? '' : 's'}`}</div>
+          </div>
+          <div class="num shrink-0 text-lg font-bold text-zinc-50">${fmt(bal)}</div>
+        </button>
+        ${b.goal > 0 ? `<div class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800"><div class="bar-fill h-full rounded-full" style="width:0%;background:${b.color}" data-w="${pct}"></div></div>` : ''}
+        ${actBtns('box', b.id, bal > 0)}
+      </div>`;
+    }).join('')}</div>` : `<div class="rounded-2xl border border-dashed border-zinc-800 p-6 text-center">
+      <div class="mx-auto mb-2 grid h-12 w-12 place-items-center rounded-full bg-zinc-900 text-2xl">🐷</div>
+      <p class="text-sm text-zinc-400">Crea cajitas para separar plata: emergencias, viajes, regalos…</p>
+      <button data-act="newBox" class="press mt-3 inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-zinc-950"><i data-lucide="plus"></i>Nueva cajita</button>
+    </div>`}
+  </div>`;
+  return hero + cardHtml + ownHtml;
+}
+function viewLoans() {
+  const all = state.loans.map(l => ({ l, i: loanInfo(l), s: loanSource(l) }));
+  const active = all.filter(x => !x.i.done).sort((a, b) => (a.i.days ?? 1e9) - (b.i.days ?? 1e9) || b.i.left - a.i.left);
+  const done = all.filter(x => x.i.done).sort((a, b) => b.l.date.localeCompare(a.l.date));
+  const toBoxes = roundM(sum(active.filter(x => x.s.own), x => x.i.left)), toPeople = roundM(sum(active.filter(x => !x.s.own), x => x.i.left));
+  const hero = `<section class="rounded-3xl border border-zinc-800 p-5" style="background: radial-gradient(120% 100% at 100% 0%, rgba(245,158,11,.16), transparent 55%), linear-gradient(160deg,#18181b,#0c0c0e)">
+    <div class="text-xs font-medium uppercase tracking-wider text-zinc-400">Debes en préstamos</div>
+    <div class="num mt-1 text-3xl font-bold tracking-tight ${toBoxes + toPeople > 0 ? 'text-amber-300' : 'text-emerald-400'}">${fmt(toBoxes + toPeople)}</div>
+    <div class="mt-3 grid grid-cols-2 gap-3 text-sm">
+      <div class="rounded-xl bg-zinc-900/70 p-2.5"><div class="text-[11px] text-zinc-500">A tus cajitas</div><div class="num font-semibold text-sky-300">${fmt(toBoxes)}</div></div>
+      <div class="rounded-xl bg-zinc-900/70 p-2.5"><div class="text-[11px] text-zinc-500">A otras personas</div><div class="num font-semibold text-zinc-100">${fmt(toPeople)}</div></div>
+    </div>
+  </section>`;
+  const card = ({ l, i, s }) => `<div class="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4 ${i.done ? 'opacity-75' : ''}">
+    <button data-act="loanDetail" data-id="${l.id}" class="press flex w-full items-center gap-3 text-left">
+      <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl" style="background:${s.color}26">${esc(s.icon)}</div>
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-sm font-semibold text-zinc-100">${esc(s.name)}</div>
+        <div class="truncate text-[11px] text-zinc-500">${fmtDate(l.date, true)}${l.note ? ' · ' + esc(l.note) : ''}</div>
+        <div class="mt-1">${loanBadge(i)}</div>
+      </div>
+      <div class="shrink-0 text-right"><div class="text-[10px] text-zinc-500">${i.done ? 'Pagaste' : 'Te falta'}</div><div class="num text-lg font-bold ${i.done ? 'text-emerald-400' : 'text-amber-300'}">${fmt(i.done ? l.amount : i.left)}</div></div>
+    </button>
+    ${i.done ? '' : `<div class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800"><div class="bar-fill h-full rounded-full bg-amber-400" style="width:0%" data-w="${i.pct}"></div></div>
+    <div class="mt-1.5 flex justify-between text-[11px] text-zinc-500"><span>Abonado ${fmt(i.paid)} de ${fmt(l.amount)}</span><span class="num">${Math.round(i.pct)}%</span></div>
+    <div class="mt-3 grid grid-cols-2 gap-2">
+      <button data-act="loanPay" data-id="${l.id}" class="press flex items-center justify-center gap-1.5 rounded-xl bg-amber-500/15 py-2 text-sm font-medium text-amber-200 ring-1 ring-amber-500/25"><i data-lucide="hand-coins"></i>Abonar</button>
+      <button data-act="loanDetail" data-id="${l.id}" class="press rounded-xl bg-zinc-800 py-2 text-sm text-zinc-200">Detalle</button>
+    </div>`}
+  </div>`;
+  const list = all.length
+    ? (active.length ? `<div class="space-y-3">${active.map(card).join('')}</div>` : `<div class="rounded-2xl border border-emerald-500/25 bg-emerald-500/[.06] p-4 text-center text-sm text-emerald-200">No debes nada en préstamos 🎉</div>`)
+      + (done.length ? `<div><div class="mb-2 px-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">Pagados</div><div class="space-y-3">${done.map(card).join('')}</div></div>` : '')
+    : `<div class="rounded-2xl border border-dashed border-zinc-800 p-6 text-center">
+      <div class="mx-auto mb-2 grid h-12 w-12 place-items-center rounded-full bg-zinc-900 text-2xl text-amber-300"><i data-lucide="hand-coins"></i></div>
+      <p class="text-sm text-zinc-400">Anota aquí si sacaste plata prestada de una cajita o si alguien te prestó.</p>
+    </div>`;
+  return hero + list + `<button data-act="newLoan" class="press flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-zinc-700 py-3.5 text-sm font-medium text-zinc-300"><i data-lucide="plus"></i>Nuevo préstamo</button>`;
 }
 
 /* ---------------- DÍAS TRABAJADOS ---------------- */
@@ -1408,6 +1630,272 @@ function saveCardSaved(el) {
   toast(v > 0 ? `${fmt(v)} guardado para ${card.name}` : 'Dinero guardado eliminado');
 }
 
+/* ---------------- Cajitas: crear / editar ---------------- */
+let bf = null;
+function openBoxSheet(box) {
+  bf = box ? { id: box.id, name: box.name, emoji: box.emoji, color: box.color, goalStr: amountToInput(box.goal) }
+    : { id: null, name: '', emoji: BOX_EMOJIS[0], color: BOX_COLORS[activeBoxes().length % BOX_COLORS.length], goalStr: '' };
+  openSheet('<div id="boxf"></div>', { title: box ? 'Editar cajita' : 'Nueva cajita', onMount: renderBoxForm });
+}
+function syncBf() { const n = $('#bx-name'), g = $('#bx-goal'); if (n) bf.name = n.value; if (g) bf.goalStr = g.value; }
+function renderBoxForm() {
+  const r = $('#boxf'); if (!r) return;
+  r.innerHTML = `
+    <div class="mb-4 flex items-center gap-3 rounded-2xl p-3" style="background:${bf.color}22">
+      <div class="grid h-12 w-12 place-items-center rounded-xl text-2xl" style="background:${bf.color}33">${esc(bf.emoji)}</div>
+      <div id="bx-preview" class="truncate text-base font-semibold text-zinc-100">${esc(bf.name) || 'Mi cajita'}</div>
+    </div>
+    <label class="${labelCls}" for="bx-name">Nombre</label>
+    <input id="bx-name" maxlength="30" class="${inputCls}" placeholder="Ej. Emergencias, Viaje, Regalos" value="${esc(bf.name)}">
+    <span class="${labelCls} mt-4">Ícono</span>
+    <div class="grid grid-cols-6 gap-2">${BOX_EMOJIS.map(e => `<button data-act="bxEmoji" data-v="${e}" class="press grid h-11 place-items-center rounded-xl text-xl ${bf.emoji === e ? 'bg-zinc-700 ring-2 ring-zinc-300' : 'bg-zinc-800/60'}">${e}</button>`).join('')}</div>
+    <span class="${labelCls} mt-4">Color</span>
+    <div class="flex flex-wrap gap-2.5">${BOX_COLORS.map(c => `<button data-act="bxColor" data-v="${c}" class="press h-9 w-9 rounded-full ${bf.color === c ? 'ring-2 ring-white ring-offset-2 ring-offset-zinc-900' : ''}" style="background:${c}" aria-label="Color ${c}"></button>`).join('')}</div>
+    <label class="${labelCls} mt-4" for="bx-goal">Meta (opcional)</label>
+    <div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="bx-goal" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-2.5 outline-none" placeholder="0" value="${esc(bf.goalStr)}"></div>
+    <button data-act="saveBox" class="press mt-5 w-full rounded-2xl bg-sky-500 py-3.5 text-base font-semibold text-zinc-950">${bf.id ? 'Guardar cambios' : 'Crear cajita'}</button>
+    ${bf.id ? `<button data-act="deleteBox" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm font-medium text-rose-400"><i data-lucide="trash-2"></i>Eliminar cajita</button>` : ''}`;
+  $('#bx-name').addEventListener('input', e => { $('#bx-preview').textContent = e.target.value || 'Mi cajita'; });
+  icons();
+}
+function saveBox() {
+  syncBf();
+  const name = bf.name.trim().slice(0, 30);
+  const goal = bf.goalStr.trim() === '' ? 0 : roundM(parseAmount(bf.goalStr));
+  if (!name) { shake($('#bx-name')); toast('Escribe un nombre para la cajita', 'error'); return; }
+  if (!Number.isFinite(goal) || goal < 0) { shake($('#bx-goal')); toast('Meta inválida', 'error'); return; }
+  const old = bf.id ? boxById(bf.id) : null;
+  if (old) Object.assign(old, { name, emoji: bf.emoji, color: bf.color, goal });
+  else state.boxes.push({ id: uid(), name, emoji: bf.emoji, color: bf.color, goal, archived: false, createdAt: Date.now(), moves: [] });
+  save(); closeSheet(); render(); toast(old ? 'Cajita actualizada' : 'Cajita creada');
+}
+
+/* ---------------- Cajitas: guardar / sacar ---------------- */
+let mf = null;
+function openMoveSheet(kind, id, type) {
+  const isCard = kind === 'card', box = isCard ? null : boxById(id), card = isCard ? cardById(id) : null;
+  if (!box && !card) return;
+  const avail = isCard ? savedPendingFor(id) : boxBalance(box);
+  if (type === 'out' && avail <= 0) { toast(isCard ? 'No hay dinero guardado a mano en esta cajita' : 'La cajita está vacía', 'error'); return; }
+  mf = { kind, id, type, avail };
+  const name = isCard ? 'cajita ' + card.name : box.name;
+  const next = isCard ? nextPayYM(card) : null;
+  const monthOpts = isCard ? Array.from({ length: 7 }, (_, k) => { const ym = ymAdd(todayYM(), k), i = cardMonthInfo(card, ym); return `<option value="${ym}" ${ym === next ? 'selected' : ''}>${monthLabel(ym)}${i.due > 0 ? ` · pago ${fmt(i.due)}${i.paid ? ' (pagado)' : ''}` : ''}</option>`; }).join('') : '';
+  openSheet(`
+    <div class="mb-4 flex items-center justify-between gap-3 rounded-2xl bg-zinc-950/60 p-3 ring-1 ring-zinc-800">
+      <span class="text-xs text-zinc-400">${type === 'out' ? (isCard ? 'Guardado a mano (lo que puedes sacar)' : 'Disponible en la cajita') : (isCard ? 'Apartado hoy para esta tarjeta' : 'Tienes en la cajita')}</span>
+      <b class="num text-zinc-100">${fmt(type === 'out' ? avail : (isCard ? cardBoxInfo(card).balance : avail))}</b>
+    </div>
+    <label class="${labelCls}" for="mv-amount">${type === 'in' ? '¿Cuánto vas a guardar?' : '¿Cuánto vas a sacar?'}</label>
+    <div id="mv-wrap" class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="mv-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0"></div>
+    ${type === 'out' ? `<button data-act="mvAll" class="press mt-2 rounded-lg bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300">Sacar todo (${fmt(avail)})</button>` : ''}
+    ${isCard && type === 'in' ? `<label class="${labelCls} mt-4" for="mv-for">Para el pago de</label><div class="relative"><select id="mv-for" class="${inputCls} pr-8">${monthOpts}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>
+      <p class="mt-1 text-[11px] text-zinc-500">Se suma al “Ya guardado” de ese pago y deja de restarse de tu saldo libre cuando vence.</p>` : ''}
+    ${isCard && type === 'out' ? '<p class="mt-2 text-[11px] text-zinc-500">Solo sale lo guardado a mano. Lo de compras apartadas se usa al pagar la tarjeta.</p>' : ''}
+    <div class="mt-4 grid grid-cols-2 gap-3">
+      <div><label class="${labelCls}" for="mv-date">Fecha</label><input id="mv-date" type="date" class="${inputCls}" value="${todayStr()}"></div>
+      <div><label class="${labelCls}" for="mv-note">Nota</label><input id="mv-note" maxlength="60" class="${inputCls}" placeholder="Opcional"></div>
+    </div>
+    <label class="mt-4 flex items-start gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5">
+      <input id="mv-affects" type="checkbox" checked class="mt-0.5 h-5 w-5 shrink-0 accent-emerald-500">
+      <span><span class="block text-sm font-medium text-zinc-100">${type === 'in' ? 'Sale de mi saldo libre del mes' : 'Pasa a mi saldo libre del mes'}</span>
+      <span class="block text-[11px] text-zinc-500">${type === 'in' ? 'Se resta del saldo del mes de la fecha. Desmárcalo si esa plata ya estaba aparte.' : 'Se suma al disponible del mes de la fecha. Desmárcalo si la gastaste directo desde la cajita.'}</span></span>
+    </label>
+    <button data-act="saveMove" class="press mt-5 w-full rounded-2xl ${type === 'in' ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-100 text-zinc-900'} py-3.5 text-base font-semibold">${type === 'in' ? 'Guardar en la cajita' : 'Sacar de la cajita'}</button>`,
+    { title: (type === 'in' ? 'Guardar en ' : 'Sacar de ') + esc(name), onMount: () => { const a = $('#mv-amount'); if (a) a.focus({ preventScroll: true }); } });
+}
+function saveMove() {
+  if (!mf) return;
+  const amount = roundM(parseAmount($('#mv-amount').value)), date = $('#mv-date').value, note = $('#mv-note').value.trim().slice(0, 60), affects = $('#mv-affects').checked;
+  if (!(amount > 0)) { shake($('#mv-wrap')); toast('Ingresa un monto mayor a 0', 'error'); return; }
+  if (mf.type === 'out' && amount > mf.avail) { shake($('#mv-wrap')); toast(`Solo puedes sacar ${fmt(mf.avail)}`, 'error'); return; }
+  if (!isValidDate(date)) { shake($('#mv-date')); toast('La fecha no es válida', 'error'); return; }
+  if (mf.kind === 'card') {
+    const m = { id: uid(), cardId: mf.id, type: mf.type, amount, date, note, affects, forYm: '', parts: [] };
+    if (mf.type === 'in') { m.forYm = $('#mv-for').value; addCardSaved(mf.id, m.forYm, amount); }
+    else m.parts = takeFromCardSaved(mf.id, amount);
+    state.cardBoxMoves.push(m);
+  } else {
+    boxById(mf.id).moves.push({ id: uid(), type: mf.type, amount, date, note, affects });
+  }
+  save(); closeSheet(); render();
+  toast(mf.type === 'in' ? `Guardaste ${fmt(amount)}` : `Sacaste ${fmt(amount)}`);
+}
+
+/* ---------------- Cajitas: detalle e historial ---------------- */
+function openBoxDetail(kind, id) {
+  const isCard = kind === 'card', box = isCard ? null : boxById(id), card = isCard ? cardById(id) : null;
+  if (!box && !card) return;
+  const moves = (isCard ? state.cardBoxMoves.filter(m => m.cardId === id) : box.moves).slice().sort((a, b) => b.date.localeCompare(a.date));
+  const ci = isCard ? cardBoxInfo(card) : null;
+  const bal = isCard ? ci.balance : boxBalance(box);
+  const savedRows = isCard ? Object.keys(state.cardSaved).filter(k => num(state.cardSaved[k][id]) > 0).sort().map(k => `<div class="flex justify-between py-1 text-xs"><span class="text-zinc-400">Pago de ${monthLabel(k)}${isPaid(k, id) ? ' · pagado' : ''}</span><span class="num text-zinc-200">${fmt(state.cardSaved[k][id])}</span></div>`).join('') : '';
+  const rows = moves.length ? moves.map(m => `<div class="flex items-center gap-3 py-2.5">
+      <div class="grid h-9 w-9 shrink-0 place-items-center rounded-xl ${m.type === 'in' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}"><i data-lucide="${m.type === 'in' ? 'arrow-down-to-line' : 'arrow-up-from-line'}"></i></div>
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-sm text-zinc-100">${m.loanId ? (m.type === 'out' ? 'Préstamo' : 'Abono a préstamo') : (m.type === 'in' ? 'Guardaste' : 'Sacaste')}${m.note && !m.loanId ? ' · ' + esc(m.note) : ''}</div>
+        <div class="truncate text-[11px] text-zinc-500">${fmtDate(m.date, true)}${isCard && m.forYm ? ` · pago de ${monthLabel(m.forYm, true)}` : ''}${m.loanId ? '' : m.affects ? (m.type === 'in' ? ' · desde tu saldo' : ' · a tu saldo') : ' · aparte'}</div>
+      </div>
+      <div class="num text-sm font-semibold ${m.type === 'in' ? 'text-emerald-300' : 'text-rose-300'}">${m.type === 'in' ? '+' : '−'}${fmt(m.amount)}</div>
+      ${m.loanId ? '<span class="w-8"></span>' : `<button data-act="delMove" data-kind="${kind}" data-id="${id}" data-m="${m.id}" class="press grid h-8 w-8 place-items-center rounded-lg bg-zinc-800 text-rose-400" aria-label="Borrar movimiento"><i data-lucide="x"></i></button>`}
+    </div>`).join('') : '<p class="py-3 text-sm text-zinc-500">Sin movimientos todavía.</p>';
+  openSheet(`
+    <div class="rounded-2xl p-4" style="background:${(isCard ? card.color : box.color)}22">
+      <div class="text-xs text-zinc-400">${isCard ? 'Apartado para esta tarjeta' : 'Saldo de la cajita'}</div>
+      <div class="num text-3xl font-bold text-zinc-50">${fmt(bal)}</div>
+      ${!isCard && box.goal > 0 ? `<div class="mt-1 text-xs text-zinc-400">Meta ${fmt(box.goal)} · faltan ${fmt(Math.max(0, box.goal - bal))}</div>` : ''}
+      ${isCard ? `<div class="mt-1 text-xs text-zinc-400">Compras apartadas ${fmt(ci.reserved)} · Guardado a mano ${fmt(ci.manual)}</div>` : ''}
+    </div>
+    ${isCard && savedRows ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3"><div class="mb-1 text-xs font-medium text-zinc-300">Guardado a mano por pago</div>${savedRows}</div>` : ''}
+    <div class="mt-3 grid ${isCard ? 'grid-cols-2' : 'grid-cols-3'} gap-2">
+      <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="in" class="press rounded-xl bg-emerald-500/15 py-2.5 text-sm font-medium text-emerald-300">Guardar</button>
+      <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="out" class="press rounded-xl bg-zinc-800 py-2.5 text-sm font-medium text-zinc-200">Sacar</button>
+      ${isCard ? '' : `<button data-act="editBox" data-id="${id}" class="press rounded-xl bg-zinc-800 py-2.5 text-sm text-zinc-200">Editar</button>`}
+    </div>
+    <div class="mt-4 text-sm font-semibold text-zinc-300">Historial</div>
+    <div class="divide-y divide-zinc-800/70">${rows}</div>`,
+    { title: isCard ? 'Cajita ' + esc(card.name) : esc(box.emoji + ' ' + box.name) });
+}
+
+/* ---------------- Préstamos ---------------- */
+let lf = null;
+function loanSourcesList() {
+  const own = activeBoxes().map(b => ({ v: 'box:' + b.id, label: `${b.emoji} ${b.name}`, avail: boxBalance(b) })).filter(x => x.avail > 0);
+  const cards = state.cards.map(c => ({ v: 'card:' + c.id, label: `💳 Cajita ${c.name}`, avail: savedPendingFor(c.id) })).filter(x => x.avail > 0);
+  return own.concat(cards);
+}
+function openLoanSheet() {
+  lf = { source: loanSourcesList().length ? 'box' : 'person', from: '', lender: '', amountStr: '', date: todayStr(), due: '', note: '', received: true };
+  openSheet('<div id="loanf"></div>', { title: 'Nuevo préstamo', onMount: renderLoanForm });
+}
+function syncLf() {
+  const g = id => $('#' + id);
+  if (g('lf-from')) lf.from = g('lf-from').value;
+  if (g('lf-lender')) lf.lender = g('lf-lender').value;
+  if (g('lf-amount')) lf.amountStr = g('lf-amount').value;
+  if (g('lf-date')) lf.date = g('lf-date').value;
+  if (g('lf-due')) lf.due = g('lf-due').value;
+  if (g('lf-note')) lf.note = g('lf-note').value;
+  if (g('lf-recv')) lf.received = g('lf-recv').checked;
+}
+function renderLoanForm() {
+  const r = $('#loanf'); if (!r) return;
+  const srcs = loanSourcesList();
+  if (lf.source === 'box' && !srcs.some(x => x.v === lf.from)) lf.from = srcs[0] ? srcs[0].v : '';
+  const segBtn = (v, label) => `<button data-act="lfSource" data-v="${v}" class="press flex-1 rounded-xl py-2 text-sm font-semibold ${lf.source === v ? 'bg-zinc-700 text-white' : 'text-zinc-400'}">${label}</button>`;
+  r.innerHTML = `
+    <div class="flex gap-1 rounded-2xl bg-zinc-800/60 p-1">${segBtn('box', 'De una cajita')}${segBtn('person', 'De una persona')}</div>
+    ${lf.source === 'box' ? (srcs.length ? `<label class="${labelCls} mt-4" for="lf-from">¿De qué cajita?</label>
+      <div class="relative"><select id="lf-from" class="${inputCls} pr-8">${srcs.map(x => `<option value="${x.v}" ${x.v === lf.from ? 'selected' : ''}>${esc(x.label)} · ${fmt(x.avail)}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>`
+      : '<p class="mt-4 rounded-xl bg-zinc-950/60 p-3 text-sm text-zinc-400 ring-1 ring-zinc-800">No tienes cajitas con dinero. Guarda primero en una cajita o elige “De una persona”.</p>')
+    : `<label class="${labelCls} mt-4" for="lf-lender">¿Quién te prestó?</label><input id="lf-lender" maxlength="40" class="${inputCls}" placeholder="Ej. Mamá, Andrés, el banco" value="${esc(lf.lender)}">`}
+    <label class="${labelCls} mt-4" for="lf-amount">¿Cuánto?</label>
+    <div id="lf-wrap" class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="lf-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0" value="${esc(lf.amountStr)}"></div>
+    <div class="mt-4 grid grid-cols-2 gap-3">
+      <div><label class="${labelCls}" for="lf-date">Fecha</label><input id="lf-date" type="date" class="${inputCls}" value="${esc(lf.date)}"></div>
+      <div><label class="${labelCls}" for="lf-due">Devolver antes de</label><input id="lf-due" type="date" class="${inputCls}" value="${esc(lf.due)}"></div>
+    </div>
+    <label class="${labelCls} mt-4" for="lf-note">¿Para qué? (opcional)</label>
+    <input id="lf-note" maxlength="60" class="${inputCls}" placeholder="Ej. Arreglo de la moto" value="${esc(lf.note)}">
+    <label class="mt-4 flex items-start gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5">
+      <input id="lf-recv" type="checkbox" ${lf.received ? 'checked' : ''} class="mt-0.5 h-5 w-5 shrink-0 accent-emerald-500">
+      <span><span class="block text-sm font-medium text-zinc-100">Recibirlo en mi saldo libre del mes</span><span class="block text-[11px] text-zinc-500">Se suma al disponible del mes de la fecha. Desmárcalo si lo gastaste directo o se pagó por fuera.</span></span>
+    </label>
+    <button data-act="saveLoan" class="press mt-5 w-full rounded-2xl bg-amber-500 py-3.5 text-base font-semibold text-zinc-950">Guardar préstamo</button>`;
+  icons();
+}
+function saveLoan() {
+  syncLf();
+  const amount = roundM(parseAmount(lf.amountStr));
+  if (!(amount > 0)) { shake($('#lf-wrap')); toast('Ingresa un monto mayor a 0', 'error'); return; }
+  if (!isValidDate(lf.date)) { shake($('#lf-date')); toast('La fecha no es válida', 'error'); return; }
+  if (lf.due && !isValidDate(lf.due)) { shake($('#lf-due')); toast('La fecha límite no es válida', 'error'); return; }
+  const loan = { id: uid(), source: 'person', boxId: '', cardId: '', lender: '', amount, date: lf.date, due: lf.due || '', note: lf.note.trim().slice(0, 60), received: lf.received, createdAt: Date.now(), payments: [] };
+  if (lf.source === 'box') {
+    const src = loanSourcesList().find(x => x.v === lf.from);
+    if (!src) { toast('Elige una cajita con dinero', 'error'); return; }
+    if (amount > src.avail) { shake($('#lf-wrap')); toast(`Esa cajita solo tiene ${fmt(src.avail)}`, 'error'); return; }
+    const [kind, id] = src.v.split(':');
+    if (kind === 'box') { loan.source = 'box'; loan.boxId = id; boxById(id).moves.push({ id: uid(), type: 'out', amount, date: lf.date, note: 'Préstamo', affects: false, loanId: loan.id }); }
+    else { loan.source = 'cardBox'; loan.cardId = id; state.cardBoxMoves.push({ id: uid(), cardId: id, type: 'out', amount, date: lf.date, note: 'Préstamo', affects: false, forYm: '', parts: takeFromCardSaved(id, amount), loanId: loan.id }); }
+  } else {
+    const lender = lf.lender.trim().slice(0, 40);
+    if (!lender) { shake($('#lf-lender')); toast('Escribe quién te prestó', 'error'); return; }
+    loan.lender = lender;
+  }
+  state.loans.push(loan);
+  save(); closeSheet(); ui.boxSeg = 'loans'; render(); toast('Préstamo guardado');
+}
+function openLoanDetail(loan) {
+  const i = loanInfo(loan), s = loanSource(loan);
+  const pays = loan.payments.slice().sort((a, b) => b.date.localeCompare(a.date));
+  openSheet(`
+    <div class="flex items-center gap-3 rounded-2xl p-3" style="background:${s.color}22">
+      <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl" style="background:${s.color}33">${esc(s.icon)}</div>
+      <div class="min-w-0 flex-1"><div class="truncate text-sm font-semibold text-zinc-100">${esc(s.name)}</div><div class="text-[11px] text-zinc-400">Prestado el ${fmtDate(loan.date, true)} · ${fmt(loan.amount)}${loan.received ? ' · recibido en tu saldo' : ''}</div></div>
+    </div>
+    <div class="mt-3 grid grid-cols-2 gap-2 text-center">
+      <div class="rounded-xl bg-zinc-800/50 py-2"><div class="text-[10px] text-zinc-500">Abonado</div><div class="num font-semibold text-emerald-300">${fmt(i.paid)}</div></div>
+      <div class="rounded-xl bg-zinc-800/50 py-2"><div class="text-[10px] text-zinc-500">Te falta</div><div class="num font-semibold ${i.left ? 'text-amber-300' : 'text-zinc-300'}">${fmt(i.left)}</div></div>
+    </div>
+    ${loan.source === 'person' ? `<label class="${labelCls} mt-4" for="ld-lender">Quién te prestó</label><input id="ld-lender" maxlength="40" class="${inputCls}" value="${esc(loan.lender)}">` : ''}
+    <div class="mt-4 grid grid-cols-2 gap-3">
+      <div><label class="${labelCls}" for="ld-due">Devolver antes de</label><input id="ld-due" type="date" class="${inputCls}" value="${esc(loan.due)}"></div>
+      <div><label class="${labelCls}" for="ld-note">Nota</label><input id="ld-note" maxlength="60" class="${inputCls}" value="${esc(loan.note)}"></div>
+    </div>
+    <div class="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3">
+      <div class="text-sm font-medium text-zinc-300">Abonos</div>
+      ${pays.length ? `<div class="mt-1 divide-y divide-zinc-800/70">${pays.map(p => `<div class="flex items-center gap-2 py-2">
+        <span class="min-w-0 flex-1 truncate text-sm text-zinc-200">${fmtDate(p.date, true)}<span class="text-[11px] text-zinc-500">${p.affects ? ' · de tu saldo' : ' · por fuera'}</span></span>
+        <span class="num text-sm font-semibold text-emerald-300">${fmt(p.amount)}</span>
+        <button data-act="delLoanPay" data-id="${loan.id}" data-p="${p.id}" class="press grid h-8 w-8 place-items-center rounded-lg bg-zinc-800 text-rose-400" aria-label="Borrar abono"><i data-lucide="x"></i></button>
+      </div>`).join('')}</div>` : '<p class="mt-1 text-xs text-zinc-500">Aún no has abonado.</p>'}
+      ${i.done ? '' : `<button data-act="loanPay" data-id="${loan.id}" class="press mt-2 w-full rounded-xl bg-amber-500/15 py-2 text-sm font-medium text-amber-200 ring-1 ring-amber-500/25">Abonar</button>`}
+    </div>
+    <button data-act="saveLoanEdit" data-id="${loan.id}" class="press mt-5 w-full rounded-2xl bg-emerald-500 py-3.5 font-semibold text-zinc-950">Guardar cambios</button>
+    <button data-act="deleteLoan" data-id="${loan.id}" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm text-rose-400"><i data-lucide="trash-2"></i>Eliminar préstamo</button>`,
+    { title: 'Detalle del préstamo' });
+}
+let lpf = null;
+function openLoanPay(loan) {
+  const i = loanInfo(loan), s = loanSource(loan);
+  lpf = { id: loan.id, left: i.left };
+  openSheet(`
+    <div class="mb-4 flex items-center justify-between gap-3 rounded-2xl bg-zinc-950/60 p-3 ring-1 ring-zinc-800"><span class="text-xs text-zinc-400">${esc(s.name)} · te falta</span><b class="num text-amber-300">${fmt(i.left)}</b></div>
+    <label class="${labelCls}" for="lp-amount">¿Cuánto abonas?</label>
+    <div id="lp-wrap" class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="lp-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0"></div>
+    <button data-act="lpAll" class="press mt-2 rounded-lg bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300">Pagar todo (${fmt(i.left)})</button>
+    ${loan.source !== 'person' ? `<p class="mt-2 text-[11px] text-sky-300/80">Este abono vuelve a la ${esc(s.name)}${loan.source === 'cardBox' ? ' (al “Ya guardado” del próximo pago)' : ''}.</p>` : ''}
+    <label class="${labelCls} mt-4" for="lp-date">Fecha</label>
+    <input id="lp-date" type="date" class="${inputCls}" value="${todayStr()}">
+    <label class="mt-4 flex items-start gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5">
+      <input id="lp-affects" type="checkbox" checked class="mt-0.5 h-5 w-5 shrink-0 accent-emerald-500">
+      <span><span class="block text-sm font-medium text-zinc-100">Sale de mi saldo libre del mes</span><span class="block text-[11px] text-zinc-500">Se resta del saldo del mes de la fecha. Desmárcalo si pagaste con plata que ya tenías aparte.</span></span>
+    </label>
+    <button data-act="saveLoanPay" class="press mt-5 w-full rounded-2xl bg-amber-500 py-3.5 text-base font-semibold text-zinc-950">Guardar abono</button>`,
+    { title: 'Abonar al préstamo', onMount: () => { const a = $('#lp-amount'); if (a) a.focus({ preventScroll: true }); } });
+}
+function saveLoanPay() {
+  const loan = lpf && state.loans.find(l => l.id === lpf.id); if (!loan) return;
+  const left = loanInfo(loan).left;
+  const amount = roundM(parseAmount($('#lp-amount').value)), date = $('#lp-date').value, affects = $('#lp-affects').checked;
+  if (!(amount > 0)) { shake($('#lp-wrap')); toast('Ingresa un monto mayor a 0', 'error'); return; }
+  if (amount > left) { shake($('#lp-wrap')); toast(`Solo te falta ${fmt(left)}`, 'error'); return; }
+  if (!isValidDate(date)) { shake($('#lp-date')); toast('La fecha no es válida', 'error'); return; }
+  const pay = { id: uid(), amount, date, affects };
+  if (loan.source === 'box') { const b = boxById(loan.boxId); if (b) b.moves.push({ id: uid(), type: 'in', amount, date, note: 'Abono préstamo', affects: false, loanId: loan.id, payId: pay.id }); }
+  if (loan.source === 'cardBox') { const c = cardById(loan.cardId); if (c) { pay.forYm = nextPayYM(c); addCardSaved(c.id, pay.forYm, amount); } }
+  loan.payments.push(pay);
+  save(); closeSheet(); render();
+  toast(amount === left ? '¡Préstamo pagado por completo! 🎉' : `Abonaste ${fmt(amount)}`);
+}
+/** Quita un abono y deshace lo que devolvió a la cajita. */
+function undoLoanPayment(loan, pay) {
+  if (loan.source === 'box') { const b = boxById(loan.boxId); if (b) b.moves = b.moves.filter(m => m.payId !== pay.id); }
+  if (loan.source === 'cardBox' && pay.forYm) addCardSaved(loan.cardId, pay.forYm, -pay.amount);
+  loan.payments = loan.payments.filter(p => p.id !== pay.id);
+}
+
 /* ---------------- Fechas de corte/pago por mes ---------------- */
 function openCardDatesSheet(card) {
   const ym = ui.ym;
@@ -1550,7 +2038,7 @@ function openSettings() {
       <div>
         <div class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">Datos y respaldos</div>
         <div class="space-y-2">
-          ${btn('exportExcel', 'file-spreadsheet', 'Exportar a Excel (.xlsx)', 'Resumen por Mes, Movimientos, Tarjetas y Días Trabajados', 'bg-emerald-500/15 text-emerald-400')}
+          ${btn('exportExcel', 'file-spreadsheet', 'Exportar a Excel (.xlsx)', 'Resumen, Movimientos, Tarjetas, Días, Cajitas y Préstamos', 'bg-emerald-500/15 text-emerald-400')}
           ${btn('importPdf', 'file-up', 'Importar extracto PDF', 'RappiCard u otra tarjeta · se procesa 100% en tu celular', 'bg-pink-500/15 text-pink-400')}
           ${btn('backupJson', 'download', 'Descargar respaldo (.json)', 'Guárdalo para pasar tus datos a otro celular', 'bg-sky-500/15 text-sky-400')}
           ${btn('restoreJson', 'upload', 'Restaurar respaldo (.json)', 'Reemplaza los datos actuales por los del archivo', 'bg-violet-500/15 text-violet-400')}
@@ -1563,7 +2051,7 @@ function openSettings() {
           ${btn('resetAll', 'rotate-ccw', 'Reiniciar en cero', 'Borra todos los datos de este dispositivo', 'bg-rose-500/15 text-rose-400')}
         </div>
       </div>
-      <p class="pb-1 text-center text-[11px] text-zinc-600">Guardado automático en este dispositivo · ${state.transactions.length} movimientos · ${state.cards.length} tarjetas · ${size} KB</p>
+      <p class="pb-1 text-center text-[11px] text-zinc-600">Guardado automático en este dispositivo · ${state.transactions.length} movimientos · ${state.cards.length} tarjetas · ${activeBoxes().length} cajitas · ${state.loans.length} préstamos · ${size} KB</p>
     </div>`, { title: 'Ajustes', onMount: () => {
       renderCloudBox();
       if (cloud.lib === 'idle' || cloud.lib === 'failed') initCloud();
@@ -1624,11 +2112,12 @@ function exportExcel() {
         'Disponible del mes': c.disp, 'Gastos efectivo/débito': c.cash, 'Apartado tarjetas': c.reservedNow,
         'Cuotas tarjeta sin apartar': c.committedUnreserved, 'Cuotas ya respaldadas (no restan)': c.committedReserved,
         'Apartado previo aplicado': c.manualApplied, 'Cuotas sin cubrir (restan)': c.committedUncovered,
+        'Sacado de cajitas': c.boxOut, 'Préstamos recibidos': c.loanIn, 'Guardado en cajitas': c.boxIn, 'Pagos de préstamos': c.loanPay,
         'Total a pagar tarjetas (banco)': c.committed, 'Saldo real libre': c.free, '% consumido': Math.round(c.pct * 10) / 10,
         'Apartado guardado pendiente': c.reservedPending,
       };
     });
-    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
+    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Sacado de cajitas','Préstamos recibidos','Guardado en cajitas','Pagos de préstamos','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
 
     const movs = state.transactions.slice().sort((a, b) => a.date.localeCompare(b.date)).map(t => {
       const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -1686,6 +2175,31 @@ function exportExcel() {
       });
     });
     addSheet(wb, dias, 'Días Trabajados', ['Tarifa diaria', 'Valor bruto']);
+
+    const cajitas = [];
+    state.boxes.forEach(b => b.moves.forEach(m => cajitas.push({
+      'Cajita': b.name + (b.archived ? ' (eliminada)' : ''), 'Tipo de cajita': 'Propia', 'Fecha': m.date, 'Movimiento': m.loanId ? (m.type === 'out' ? 'Préstamo' : 'Abono a préstamo') : (m.type === 'in' ? 'Guardar' : 'Sacar'),
+      'Monto': m.type === 'in' ? m.amount : -m.amount, 'Afecta saldo del mes': m.loanId ? 'No' : (m.affects ? 'Sí' : 'No'), 'Para el pago de': '', 'Nota': m.note,
+    })));
+    state.cardBoxMoves.forEach(m => { const c = cardById(m.cardId); cajitas.push({
+      'Cajita': 'Cajita ' + (c ? c.name : 'tarjeta'), 'Tipo de cajita': 'Tarjeta', 'Fecha': m.date, 'Movimiento': m.loanId ? 'Préstamo' : (m.type === 'in' ? 'Guardar' : 'Sacar'),
+      'Monto': m.type === 'in' ? m.amount : -m.amount, 'Afecta saldo del mes': m.loanId ? 'No' : (m.affects ? 'Sí' : 'No'), 'Para el pago de': m.forYm ? monthLabel(m.forYm) : '', 'Nota': m.note,
+    }); });
+    cajitas.sort((a, b) => a.Fecha.localeCompare(b.Fecha));
+    addSheet(wb, cajitas, 'Cajitas', ['Monto']);
+    const saldosCajitas = activeBoxes().map(b => ({ 'Cajita': b.name, 'Tipo': 'Propia', 'Saldo': boxBalance(b), 'Meta': b.goal || '' }))
+      .concat(state.cards.map(c => ({ 'Cajita': 'Cajita ' + c.name, 'Tipo': 'Tarjeta', 'Saldo': cardBoxInfo(c).balance, 'Meta': '' })));
+    addSheet(wb, saldosCajitas, 'Saldos de cajitas', ['Saldo', 'Meta']);
+    const prestamos = state.loans.map(l => { const i = loanInfo(l), s = loanSource(l); return {
+      'Origen': s.name, 'Tipo': s.own ? 'De una cajita' : 'De una persona', 'Fecha': l.date, 'Monto': l.amount, 'Abonado': i.paid, 'Falta': i.left,
+      'Devolver antes de': l.due, 'Recibido en saldo': l.received ? 'Sí' : 'No', 'Estado': i.done ? 'Pagado' : 'Pendiente', 'Nota': l.note,
+    }; });
+    addSheet(wb, prestamos, 'Préstamos', ['Monto', 'Abonado', 'Falta']);
+    const abonos = [];
+    state.loans.forEach(l => l.payments.forEach(p => abonos.push({ 'Préstamo': loanSource(l).name, 'Fecha': p.date, 'Abono': p.amount, 'Sale del saldo del mes': p.affects ? 'Sí' : 'No' })));
+    abonos.sort((a, b) => a.Fecha.localeCompare(b.Fecha));
+    addSheet(wb, abonos, 'Abonos de préstamos', ['Abono']);
+
     XLSX.writeFile(wb, `finanzas_mes_vencido_${todayStr()}.xlsx`);
     toast('Excel exportado');
   } catch (e) { console.error(e); toast('Error al generar el Excel', 'error'); }
@@ -1706,7 +2220,7 @@ $('#restore-file').addEventListener('change', e => {
       const data = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
       if (!data || typeof data !== 'object' || !(Array.isArray(data.transactions) || Array.isArray(data.cards) || data.months)) throw new Error('formato');
       const clean = sanitize(data);
-      const ok = await confirmDialog('Restaurar respaldo', `Se reemplazarán tus datos actuales por ${clean.transactions.length} movimientos y ${clean.cards.length} tarjetas del archivo.`, 'Restaurar', true);
+      const ok = await confirmDialog('Restaurar respaldo', `Se reemplazarán tus datos actuales por ${clean.transactions.length} movimientos, ${clean.cards.length} tarjetas, ${clean.boxes.length} cajitas y ${clean.loans.length} préstamos del archivo.`, 'Restaurar', true);
       if (!ok) return;
       state = clean; save(); closeSheet(); render(true); toast('Respaldo restaurado');
     } catch (err) { toast('El archivo no es un respaldo válido', 'error'); }
@@ -2366,9 +2880,26 @@ function buildSample() {
   // Días con valor distinto
   s.months[p1].workDays['6'] = { amount: 250000, note: 'Turno festivo' };
   if (tDay >= 2) s.months[cur].workDays['2'] = { amount: 120000, note: 'Cliente B (medio turno)' };
-  // Dinero ya guardado aparte para el pago de Mastercard de este mes
+  // Dinero ya guardado aparte para el pago de Mastercard de este mes (desde su cajita)
   s.cardSaved[cur] = { [mc.id]: 200000 };
+  s.cardBoxMoves = [{ id: uid(), cardId: mc.id, type: 'in', amount: 200000, date: D(cur, 1), note: 'Para la tarjeta', affects: false, forYm: cur, parts: [] }];
+  // Cajitas propias y préstamos
+  const emerg = { id: uid(), name: 'Emergencias', emoji: '🆘', color: '#38bdf8', goal: 3000000, archived: false, createdAt: Date.now(), moves: [
+    { id: uid(), type: 'in', amount: 800000, date: D(p2, 10), note: 'Primer ahorro', affects: false },
+    { id: uid(), type: 'in', amount: 300000, date: D(p1, 16), note: '', affects: true },
+  ] };
+  const viaje = { id: uid(), name: 'Viaje', emoji: '✈️', color: '#a78bfa', goal: 2000000, archived: false, createdAt: Date.now(), moves: [
+    { id: uid(), type: 'in', amount: 600000, date: D(p1, 20), note: '', affects: true },
+  ] };
+  s.boxes = [emerg, viaje];
+  const loanBox = { id: uid(), source: 'box', boxId: emerg.id, cardId: '', lender: '', amount: 250000, date: D(p1, 25), due: D(ymAdd(cur, 1), 15), note: 'Arreglo de la moto', received: true, createdAt: Date.now(), payments: [] };
+  emerg.moves.push({ id: uid(), type: 'out', amount: 250000, date: loanBox.date, note: 'Préstamo', affects: false, loanId: loanBox.id });
+  const payId = uid(), payDate = D(cur, Math.min(5, tDay));
+  loanBox.payments.push({ id: payId, amount: 100000, date: payDate, affects: true });
+  emerg.moves.push({ id: uid(), type: 'in', amount: 100000, date: payDate, note: 'Abono préstamo', affects: false, loanId: loanBox.id, payId });
+  s.loans = [loanBox, { id: uid(), source: 'person', boxId: '', cardId: '', lender: 'Mamá', amount: 400000, date: D(p2, 12), due: '', note: 'Matrícula', received: true, createdAt: Date.now(), payments: [{ id: uid(), amount: 150000, date: D(p1, 15), affects: true }] }];
   s.cardPaid[p2] = { [visa.id]: true, [mc.id]: true };
+
   s.cardPaid[p1] = { [visa.id]: true, [mc.id]: true };
   return sanitize(s);
 }
@@ -2388,8 +2919,8 @@ function loadScriptOnce(url, timeoutMs) {
     document.head.appendChild(sc);
   });
 }
-const isEmptyState = st => !st.transactions.length && !st.cards.length && !st.fixed.length && !Object.keys(st.months).length && !Object.keys(st.cardSaved || {}).length;
-const stateSummary = st => `${st.transactions.length} movimiento${st.transactions.length === 1 ? '' : 's'} · ${st.cards.length} tarjeta${st.cards.length === 1 ? '' : 's'}`;
+const isEmptyState = st => !st.transactions.length && !st.cards.length && !st.fixed.length && !Object.keys(st.months).length && !Object.keys(st.cardSaved || {}).length && !(st.boxes || []).length && !(st.loans || []).length;
+const stateSummary = st => `${st.transactions.length} movimiento${st.transactions.length === 1 ? '' : 's'} · ${st.cards.length} tarjeta${st.cards.length === 1 ? '' : 's'}${(st.boxes || []).length ? ` · ${st.boxes.length} cajita${st.boxes.length === 1 ? '' : 's'}` : ''}`;
 const fmtStamp = iso => { const d = new Date(iso); return isNaN(d) ? '—' : d.toLocaleString('es-CO', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
 
 async function initCloud() {
@@ -2641,7 +3172,72 @@ const actions = {
   goToday() { if (ui.ym !== todayYM()) { ui.ym = todayYM(); render(true); } },
   openSettings,
   closeSheet() { closeSheet(); },
-  newTx() { openTxSheet(null); },
+  newTx() { if (ui.tab === 'cajitas') { if (ui.boxSeg === 'loans') openLoanSheet(); else openBoxSheet(null); } else openTxSheet(null); },
+  boxSeg(el) { ui.boxSeg = el.dataset.v === 'loans' ? 'loans' : 'boxes'; ui.tab = 'cajitas'; render(true); window.scrollTo({ top: 0 }); },
+  newBox() { openBoxSheet(null); },
+  editBox(el) { const b = boxById(el.dataset.id); if (b) openBoxSheet(b); },
+  bxEmoji(el) { syncBf(); bf.emoji = el.dataset.v; renderBoxForm(); },
+  bxColor(el) { syncBf(); bf.color = el.dataset.v; renderBoxForm(); },
+  saveBox,
+  async deleteBox() {
+    const b = bf && boxById(bf.id); if (!b) return;
+    const bal = boxBalance(b);
+    if (bal !== 0) { toast(`Saca primero los ${fmt(bal)} de la cajita`, 'error'); return; }
+    if (state.loans.some(l => l.source === 'box' && l.boxId === b.id && !loanInfo(l).done)) { toast('Esta cajita tiene un préstamo sin pagar', 'error'); return; }
+    if (!(await confirmDialog('Eliminar cajita', `“${esc(b.name)}” desaparecerá de la lista. Su historial se conserva en tus meses y en el Excel.`, 'Eliminar', true))) return;
+    b.archived = true; save(); closeSheet(); render(); toast('Cajita eliminada');
+  },
+  boxMove(el) { openMoveSheet(el.dataset.kind, el.dataset.id, el.dataset.type === 'out' ? 'out' : 'in'); },
+  boxDetail(el) { openBoxDetail(el.dataset.kind, el.dataset.id); },
+  mvAll() { const a = $('#mv-amount'); if (a && mf) a.value = amountToInput(mf.avail); },
+  saveMove,
+  async delMove(el) {
+    const kind = el.dataset.kind, id = el.dataset.id, mid = el.dataset.m;
+    if (kind === 'card') {
+      const m = state.cardBoxMoves.find(x => x.id === mid); if (!m || m.loanId) return;
+      if (m.type === 'in' && num(state.cardSaved[m.forYm] && state.cardSaved[m.forYm][id]) < m.amount) { toast('Esa plata ya se usó o se sacó: no se puede borrar', 'error'); return; }
+      if (!(await confirmDialog('Borrar movimiento', `Se deshará este movimiento de ${fmt(m.amount)}.`, 'Borrar', true))) return;
+      if (m.type === 'in') addCardSaved(id, m.forYm, -m.amount); else m.parts.forEach(p => addCardSaved(id, p.ym, p.amount));
+      state.cardBoxMoves = state.cardBoxMoves.filter(x => x.id !== mid);
+    } else {
+      const b = boxById(id); const m = b && b.moves.find(x => x.id === mid); if (!m || m.loanId) return;
+      if (m.type === 'in' && boxBalance(b) - m.amount < 0) { toast('Esa plata ya salió de la cajita: no se puede borrar', 'error'); return; }
+      if (!(await confirmDialog('Borrar movimiento', `Se deshará este movimiento de ${fmt(m.amount)}.`, 'Borrar', true))) return;
+      b.moves = b.moves.filter(x => x.id !== mid);
+    }
+    save(); render(); openBoxDetail(kind, id); toast('Movimiento borrado');
+  },
+  newLoan() { openLoanSheet(); },
+  lfSource(el) { syncLf(); lf.source = el.dataset.v === 'box' ? 'box' : 'person'; renderLoanForm(); },
+  saveLoan,
+  loanDetail(el) { const l = state.loans.find(x => x.id === el.dataset.id); if (l) openLoanDetail(l); },
+  loanPay(el) { const l = state.loans.find(x => x.id === el.dataset.id); if (l) openLoanPay(l); },
+  lpAll() { const a = $('#lp-amount'); if (a && lpf) a.value = amountToInput(lpf.left); },
+  saveLoanPay,
+  saveLoanEdit(el) {
+    const l = state.loans.find(x => x.id === el.dataset.id); if (!l) return;
+    const due = $('#ld-due').value;
+    if (due && !isValidDate(due)) { shake($('#ld-due')); toast('La fecha no es válida', 'error'); return; }
+    if (l.source === 'person') { const n = $('#ld-lender').value.trim().slice(0, 40); if (!n) { shake($('#ld-lender')); toast('Escribe quién te prestó', 'error'); return; } l.lender = n; }
+    l.due = due || ''; l.note = $('#ld-note').value.trim().slice(0, 60);
+    save(); closeSheet(); render(); toast('Préstamo actualizado');
+  },
+  async delLoanPay(el) {
+    const l = state.loans.find(x => x.id === el.dataset.id); const p = l && l.payments.find(x => x.id === el.dataset.p); if (!p) return;
+    if (l.source === 'box' && boxById(l.boxId) && boxBalance(boxById(l.boxId)) < p.amount) { toast('Esa plata ya salió de la cajita: no se puede borrar el abono', 'error'); return; }
+    if (!(await confirmDialog('Borrar abono', `Se quitará el abono de ${fmt(p.amount)}${l.source !== 'person' ? ' y se descontará de la cajita' : ''}.`, 'Borrar', true))) return;
+    undoLoanPayment(l, p); save(); render(); openLoanDetail(l); toast('Abono borrado');
+  },
+  async deleteLoan(el) {
+    const l = state.loans.find(x => x.id === el.dataset.id); if (!l) return;
+    if (!(await confirmDialog('Eliminar préstamo', l.source === 'person' ? 'Se borrará el préstamo y sus abonos.' : 'Se borrará el préstamo y sus abonos, y la plata vuelve a quedar como estaba en la cajita.', 'Eliminar', true))) return;
+    [...l.payments].forEach(p => undoLoanPayment(l, p));
+    if (l.source === 'box') { const b = boxById(l.boxId); if (b) b.moves = b.moves.filter(m => m.loanId !== l.id); }
+    if (l.source === 'cardBox') { const m = state.cardBoxMoves.find(x => x.loanId === l.id); if (m) { m.parts.forEach(pt => addCardSaved(l.cardId, pt.ym, pt.amount)); state.cardBoxMoves = state.cardBoxMoves.filter(x => x !== m); } }
+    state.loans = state.loans.filter(x => x.id !== l.id);
+    save(); closeSheet(); render(); toast('Préstamo eliminado');
+  },
+
   editTx(el) { const t = state.transactions.find(x => x.id === el.dataset.id); if (t) openTxSheet(t); },
   txType(el) { syncTxf(); txf.type = el.dataset.v; txf.category = txf.type === 'income' ? INCOME_CATS[0].id : 'Alimentación'; renderTxForm(); },
   txCat(el) { syncTxf(); txf.category = el.dataset.v; renderTxForm(); },
@@ -2669,13 +3265,15 @@ const actions = {
     const n = state.transactions.filter(t => t.method === cf.id).length;
     const ok = await confirmDialog('Eliminar tarjeta', n ? `Esta tarjeta tiene ${n} movimiento${n === 1 ? '' : 's'} asociado${n === 1 ? '' : 's'}. Se eliminarán también, junto con sus cuotas.` : '¿Seguro que deseas eliminar esta tarjeta?', 'Eliminar', true);
     if (!ok) return;
-    const id = cf.id;
+    const id = cf.id, cardName = (cardById(id) || {}).name || 'tarjeta';
     state.cards = state.cards.filter(c => c.id !== id);
     state.transactions = state.transactions.filter(t => t.method !== id);
     state.fixed.forEach(f => { if (f.method === id) f.method = 'cash'; });
     Object.values(state.cardPaid).forEach(m => { delete m[id]; });
     Object.keys(state.cardDates).forEach(k => clearCardDates(id, k));
     Object.keys(state.cardSaved).forEach(k => setCardSaved(id, k, 0));
+    state.cardBoxMoves = state.cardBoxMoves.filter(m => m.cardId !== id);
+    state.loans.forEach(l => { if (l.source === 'cardBox' && l.cardId === id) { l.source = 'person'; l.lender = 'Cajita ' + cardName; l.cardId = ''; l.payments.forEach(p => delete p.forYm); } });
     if (ui.filterMethod === id) ui.filterMethod = 'all';
     save(); closeSheet(); render(); toast('Tarjeta eliminada');
   },
@@ -2816,7 +3414,7 @@ const actions = {
     state = buildSample(); save(); ui.ym = todayYM(); ui.tab = 'resumen'; closeSheet(); render(true); toast('Datos de ejemplo cargados');
   },
   async resetAll() {
-    if (!(await confirmDialog('Reiniciar en cero', `Se borrarán TODOS los datos de este dispositivo: movimientos, tarjetas, días trabajados y ajustes.${cloud.user ? ' <b>Como tienes la sincronización activa, también se borrarán en la nube y en tus otros dispositivos.</b>' : ''}`, 'Borrar todo', true))) return;
+    if (!(await confirmDialog('Reiniciar en cero', `Se borrarán TODOS los datos de este dispositivo: movimientos, tarjetas, cajitas, préstamos, días trabajados y ajustes.${cloud.user ? ' <b>Como tienes la sincronización activa, también se borrarán en la nube y en tus otros dispositivos.</b>' : ''}`, 'Borrar todo', true))) return;
     state = defaultState(); save(); ui.ym = todayYM(); ui.filterMethod = 'all'; ui.filterType = 'all'; closeSheet(); render(true); toast('Datos reiniciados');
   },
 };

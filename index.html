@@ -1028,7 +1028,7 @@ function viewTarjetas() {
       .map(e => `<div class="flex items-center justify-between gap-3 py-2 text-sm">
         <div class="min-w-0"><div class="truncate text-zinc-200">${esc(e.tx.description || e.tx.category)}</div>
         <div class="text-[11px] text-zinc-500">Compra ${fmtDate(e.tx.date, true)}${e.total > 1 ? ` · cuota ${e.n}/${e.total}` : ''}${e.interest ? ` · <span class="text-rose-300/90">capital ${fmt(e.capital)} + interés ${fmt(e.interest)}</span>` : e.total > 1 ? ' · sin intereses' : ''}</div>
-        ${e.tx.reserveNow ? `<span class="mt-1 inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300"><i data-lucide="shield-check"></i>Respaldado / Ya apartado en ${monthLabel(e.tx.date.slice(0, 7), true)}</span>` : '<span class="mt-1 inline-flex rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">A crédito · se resta este mes</span>'}</div>
+        ${e.tx.reserveNow ? `<span class="mt-1 inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300"><i data-lucide="shield-check"></i>Ya apartado de tu saldo de ${monthLabel(e.tx.date.slice(0, 7), true)}</span>` : '<span class="mt-1 inline-flex rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">A crédito · se resta este mes</span>'}</div>
         <div class="num shrink-0 text-zinc-100">${fmt(e.amount)}</div></div>`).join('')
       : `<p class="py-2 text-sm text-zinc-500">Sin cargos para este mes.</p>`;
     return `<div class="overflow-hidden rounded-3xl border border-zinc-800 bg-zinc-900/60">
@@ -1128,7 +1128,7 @@ function viewBoxes() {
           </div>
           <div class="num shrink-0 text-lg font-bold text-zinc-50">${fmt(i.balance)}</div>
         </button>
-        ${i.balance > 0 ? `<div class="mt-2 text-[11px] text-zinc-500">Compras apartadas ${fmt(i.reserved)} · Guardado a mano ${fmt(i.manual)}</div>` : ''}
+        ${cardBoxSplit(c, i, nx)}
         ${actBtns('card', c.id, i.manual > 0)}
       </div>`;
     }).join('')}</div></div>` : '';
@@ -1365,6 +1365,16 @@ function toast(msg, type = 'ok') {
 function shake(el) { if (!el) return; el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); }
 const inputCls = 'w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2.5 text-zinc-100 outline-none focus:border-emerald-500';
 const labelCls = 'mb-1 block text-xs font-medium text-zinc-400';
+
+/** Explica de dónde sale el saldo de la cajita de una tarjeta y a qué pago va. */
+function cardBoxSplit(c, i, nx) {
+  if (!(i.balance > 0) && !(nx.due > 0 && !nx.paid)) return '';
+  const pend = nx.due > 0 && !nx.paid, forNext = pend ? Math.min(nx.coveredDue, i.balance) : 0, later = roundM(i.balance - forNext);
+  const pct = pend ? clamp(nx.coveredDue / nx.due * 100, 0, 100) : 0;
+  return `${pend ? `<div class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800"><div class="h-full rounded-full" style="width:${pct}%;background:${c.color}"></div></div>
+    <div class="mt-1.5 flex justify-between text-[11px]"><span class="text-zinc-400">Cubre <b class="num text-zinc-200">${fmt(forNext)}</b> del pago de ${monthLabel(i.next, true)}</span>${later > 0 ? `<span class="text-zinc-500">+ ${fmt(later)} para pagos siguientes</span>` : ''}</div>` : ''}
+    ${i.balance > 0 ? `<div class="mt-1 text-[11px] text-zinc-500">Apartado al comprar ${fmt(i.reserved)} · Guardado por ti ${fmt(i.manual)}</div>` : ''}`;
+}
 
 /* ---------------- Formulario de movimiento ---------------- */
 let txf = null;
@@ -1748,7 +1758,7 @@ function openMoveSheet(kind, id, type) {
   const monthOpts = isCard ? Array.from({ length: 7 }, (_, k) => { const ym = ymAdd(todayYM(), k), i = cardMonthInfo(card, ym); return `<option value="${ym}" ${ym === next ? 'selected' : ''}>${monthLabel(ym)}${i.due > 0 ? ` · pago ${fmt(i.due)}${i.paid ? ' (pagado)' : ''}` : ''}</option>`; }).join('') : '';
   openSheet(`
     <div class="mb-4 flex items-center justify-between gap-3 rounded-2xl bg-zinc-950/60 p-3 ring-1 ring-zinc-800">
-      <span class="text-xs text-zinc-400">${type === 'out' ? (isCard ? 'Guardado a mano (lo que puedes sacar)' : 'Disponible en la cajita') : (isCard ? 'Apartado hoy para esta tarjeta' : 'Tienes en la cajita')}</span>
+      <span class="text-xs text-zinc-400">${type === 'out' ? (isCard ? 'Guardado por ti (lo que puedes sacar)' : 'Disponible en la cajita') : (isCard ? 'Apartado hoy para esta tarjeta' : 'Tienes en la cajita')}</span>
       <b class="num text-zinc-100">${fmt(type === 'out' ? avail : (isCard ? cardBoxInfo(card).balance : avail))}</b>
     </div>
     <label class="${labelCls}" for="mv-amount">${type === 'in' ? '¿Cuánto vas a guardar?' : '¿Cuánto vas a sacar?'}</label>
@@ -1810,7 +1820,15 @@ function openBoxDetail(kind, id) {
   const moves = (isCard ? state.cardBoxMoves.filter(m => m.cardId === id) : box.moves).slice().sort((a, b) => b.date.localeCompare(a.date));
   const ci = isCard ? cardBoxInfo(card) : null;
   const bal = isCard ? ci.balance : boxBalance(box);
-  const savedRows = isCard ? Object.keys(state.cardSaved).filter(k => num(state.cardSaved[k][id]) > 0).sort().map(k => `<div class="flex justify-between py-1 text-xs"><span class="text-zinc-400">Pago de ${monthLabel(k)}${isPaid(k, id) ? ' · pagado' : ''}</span><span class="num text-zinc-200">${fmt(state.cardSaved[k][id])}</span></div>`).join('') : '';
+  const savedRows = isCard ? savedMonths(id).map(k => `<div class="flex justify-between py-1 text-xs"><span class="text-zinc-400">Para el pago de ${monthLabel(k)}</span><span class="num text-zinc-200">${fmt(state.cardSaved[k][id])}</span></div>`).join('') : '';
+  let resRows = '';
+  if (isCard) {
+    const g = new Map();
+    for (const e of allEntries()) if (e.card.id === id && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= todayYM() && !isPaid(e.ym, id)) {
+      const r = g.get(e.tx.id) || { tx: e.tx, amt: 0, yms: [] }; r.amt += e.amount; r.yms.push(e.ym); g.set(e.tx.id, r);
+    }
+    resRows = [...g.values()].sort((a, b) => a.yms[0].localeCompare(b.yms[0])).map(r => `<div class="flex justify-between gap-3 py-1 text-xs"><span class="min-w-0 truncate text-zinc-400">${esc(r.tx.description)} · compra ${fmtDate(r.tx.date, true)} → pago de ${monthLabel(r.yms[0], true)}${r.yms.length > 1 ? ` a ${monthLabel(r.yms.at(-1), true)}` : ''}</span><span class="num shrink-0 text-zinc-200">${fmt(roundM(r.amt))}</span></div>`).join('');
+  }
   const rows = moves.length ? moves.map(m => `<div class="flex items-center gap-3 py-2.5">
       <div class="grid h-9 w-9 shrink-0 place-items-center rounded-xl ${m.type === 'in' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}"><i data-lucide="${m.type === 'in' ? 'arrow-down-to-line' : 'arrow-up-from-line'}"></i></div>
       <div class="min-w-0 flex-1">
@@ -1825,9 +1843,10 @@ function openBoxDetail(kind, id) {
       <div class="text-xs text-zinc-400">${isCard ? 'Apartado para esta tarjeta' : 'Saldo de la cajita'}</div>
       <div class="num text-3xl font-bold text-zinc-50">${fmt(bal)}</div>
       ${!isCard && box.goal > 0 ? `<div class="mt-1 text-xs text-zinc-400">Meta ${fmt(box.goal)} · faltan ${fmt(Math.max(0, box.goal - bal))}</div>` : ''}
-      ${isCard ? `<div class="mt-1 text-xs text-zinc-400">Compras apartadas ${fmt(ci.reserved)} · Guardado a mano ${fmt(ci.manual)}</div>` : ''}
+      ${isCard ? `<div class="mt-1 text-xs text-zinc-400">Apartado al comprar ${fmt(ci.reserved)} · Guardado por ti ${fmt(ci.manual)}</div>` : ''}
     </div>
-    ${isCard && savedRows ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3"><div class="mb-1 text-xs font-medium text-zinc-300">Guardado a mano por pago</div>${savedRows}</div>` : ''}
+    ${isCard && resRows ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3"><div class="text-xs font-medium text-zinc-300">Apartado al comprar</div><div class="mb-1 text-[11px] text-zinc-500">Ya se descontó de tu saldo el mes de la compra. Queda aquí hasta que pagues esas cuotas; no se puede sacar.</div>${resRows}</div>` : ''}
+    ${isCard && savedRows ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3"><div class="text-xs font-medium text-zinc-300">Guardado por ti</div><div class="mb-1 text-[11px] text-zinc-500">Lo que guardaste con el botón Guardar. Esto sí lo puedes sacar.</div>${savedRows}</div>` : ''}
     <div class="mt-3 grid ${isCard ? 'grid-cols-2' : 'grid-cols-3'} gap-2">
       <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="in" class="press rounded-xl bg-emerald-500/15 py-2.5 text-sm font-medium text-emerald-300">Guardar</button>
       <button data-act="boxMove" data-kind="${kind}" data-id="${id}" data-type="out" class="press rounded-xl bg-zinc-800 py-2.5 text-sm font-medium text-zinc-200">Sacar</button>
@@ -1842,7 +1861,7 @@ function openBoxDetail(kind, id) {
 let lf = null;
 function loanSourcesList() {
   const own = activeBoxes().map(b => ({ v: 'box:' + b.id, label: `${b.emoji} ${b.name}`, avail: boxBalance(b) })).filter(x => x.avail > 0);
-  const cards = state.cards.map(c => ({ v: 'card:' + c.id, label: `💳 Cajita ${c.name}`, avail: savedPendingFor(c.id) })).filter(x => x.avail > 0);
+  const cards = state.cards.map(c => ({ v: 'card:' + c.id, label: `💳 Cajita ${c.name} (guardado por ti)`, avail: savedPendingFor(c.id) })).filter(x => x.avail > 0);
   return own.concat(cards);
 }
 function openLoanSheet() {

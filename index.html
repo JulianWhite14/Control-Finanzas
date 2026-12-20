@@ -162,6 +162,7 @@ const BOX_EMOJIS = ['💰','🆘','✈️','🏠','🎁','🚗','🎓','🩺','�
 const SPECIAL_CATS = [
   { id: 'Guardado en cajitas', icon: 'piggy-bank', color: '#10b981' },
   { id: 'Pagos de préstamos',  icon: 'hand-coins', color: '#f59e0b' },
+  { id: 'Intereses de tarjeta', icon: 'percent', color: '#ef4444' },
 ];
 
 /* =========================================================
@@ -290,6 +291,7 @@ function sanitize(o) {
         };
         if (t.fixedId) tx.fixedId = String(t.fixedId);
         if (method !== 'cash') tx.reserveNow = t.reserveNow === true;
+        if (method !== 'cash' && tx.installments > 1 && num(t.rate) > 0) { tx.rate = Math.min(num(t.rate), 999); tx.rateType = t.rateType === 'ea' ? 'ea' : 'mv'; }
         return tx;
       });
   }
@@ -507,11 +509,28 @@ function splitAmount(total, n) {
   arr[n - 1] += T - base * n;
   return arr.map(x => x / f);
 }
+/** Tasa mensual (decimal) de una compra a cuotas con intereses; 0 si es sin intereses. */
+function txMonthlyRate(tx) {
+  const n = parseInt(tx.installments) || 1, r = num(tx.rate);
+  if (tx.method === 'cash' || n < 2 || !(r > 0)) return 0;
+  return tx.rateType === 'ea' ? Math.pow(1 + r / 100, 1 / 12) - 1 : r / 100;
+}
+const rateLabel = tx => `${String(+num(tx.rate).toFixed(2)).replace('.', ',')}% ${tx.rateType === 'ea' ? 'E.A.' : 'M.V.'}`;
+/** Cuotas de una compra. Con intereses: abono fijo a capital + interés sobre el saldo que se debe (como cobran las tarjetas en Colombia). */
 function schedule(tx, card) {
   const n = clamp(parseInt(tx.installments) || 1, 1, 36);
   const first = firstBillingYM(tx.date, card);
-  return splitAmount(tx.amount, n).map((amount, i) => ({ tx, card, ym: ymAdd(first, i), n: i + 1, total: n, amount }));
+  const i = txMonthlyRate(tx);
+  let bal = tx.amount;
+  return splitAmount(tx.amount, n).map((capital, k) => {
+    const interest = i ? roundM(bal * i) : 0;
+    bal = roundM(bal - capital);
+    return { tx, card, ym: ymAdd(first, k), n: k + 1, total: n, capital, interest, amount: roundM(capital + interest) };
+  });
 }
+/** Intereses totales y total a pagar de una compra. */
+function txInterest(tx) { const c = tx.method !== 'cash' && cardById(tx.method); return c && txMonthlyRate(tx) ? roundM(sum(schedule(tx, c), e => e.interest)) : 0; }
+const txTotal = tx => roundM(tx.amount + txInterest(tx));
 function allEntries() {
   if (_entries) return _entries;
   const out = [];
@@ -535,7 +554,7 @@ function monthCalc(ym, excludeId) {
   const cash = roundM(sum(cashTx, t => t.amount));
   // Compras con tarjeta de este mes que se apartan de inmediato (monto total)
   const reservedTx = txs.filter(t => t.type === 'expense' && t.method !== 'cash' && t.reserveNow === true && cardById(t.method));
-  const reservedNow = roundM(sum(reservedTx, t => t.amount));
+  const reservedNow = roundM(sum(reservedTx, t => txTotal(t)));
   // Cuotas que vencen este mes
   const entries = allEntries().filter(e => e.ym === ym && e.tx.id !== excludeId);
   const committed = roundM(sum(entries, e => e.amount));
@@ -556,7 +575,7 @@ function monthCalc(ym, excludeId) {
     const applied = Math.min(roundM(num(savedMap[cid])), unres);
     manualApplied += applied;
     const factor = unres > 0 ? (unres - applied) / unres : 0;
-    for (const e of list) uncoveredByCat[e.tx.category] = (uncoveredByCat[e.tx.category] || 0) + e.amount * factor;
+    for (const e of list) { uncoveredByCat[e.tx.category] = (uncoveredByCat[e.tx.category] || 0) + e.capital * factor; if (e.interest) uncoveredByCat['Intereses de tarjeta'] = (uncoveredByCat['Intereses de tarjeta'] || 0) + e.interest * factor; }
   }
   manualApplied = roundM(manualApplied);
   const committedUncovered = roundM(committedUnreserved - manualApplied);
@@ -596,7 +615,7 @@ function cardMonthInfo(card, ym) {
   const dueDate = `${ym}-${pad(Math.min(dts.dueDay, dim(ym)))}`;
   const daysTo = dayDiff(todayStr(), dueDate);
   // Cupo usado: todas las cuotas sin pagar, incluidas las pendientes de meses anteriores
-  const used = roundM(sum(mine.filter(e => !isPaid(e.ym, card.id)), e => e.amount));
+  const used = roundM(sum(mine.filter(e => !isPaid(e.ym, card.id)), e => e.capital));
   const manualSaved = roundM(num(state.cardSaved[ym] && state.cardSaved[ym][card.id]));
   const unreservedDue = Math.max(0, roundM(due - reservedDue));
   const manualApplied = Math.min(manualSaved, unreservedDue);
@@ -628,9 +647,16 @@ function cardBoxInfo(card) {
   return { balance, manual, reserved: roundM(Math.max(0, balance - manual)), next: nextPayYM(card) };
 }
 function addCardSaved(cardId, ym, delta) { setCardSaved(cardId, ym, Math.max(0, roundM(num(state.cardSaved[ym] && state.cardSaved[ym][cardId]) + delta))); }
-/** Saca dinero de lo "Ya guardado" de una tarjeta (de los pagos más lejanos primero) y devuelve de dónde salió. */
+/** Pagos sin pagar con dinero guardado a mano, del más cercano al más lejano. */
+const savedMonths = cardId => Object.keys(state.cardSaved).filter(k => num(state.cardSaved[k][cardId]) > 0 && !isPaid(k, cardId)).sort();
+/** Cuánto quedaría sin cubrir un pago si se saca 'amount' de lo guardado para él. */
+function uncoveredAfterTake(card, ym, amount) {
+  const i = cardMonthInfo(card, ym), saved = Math.max(0, i.manualSaved - amount);
+  return Math.max(0, roundM(i.due - i.reservedDue - Math.min(saved, i.unreservedDue)));
+}
+/** Saca dinero de lo "Ya guardado" de una tarjeta (del pago más cercano primero) y devuelve de dónde salió. */
 function takeFromCardSaved(cardId, amount) {
-  const months = Object.keys(state.cardSaved).filter(k => num(state.cardSaved[k][cardId]) > 0 && !isPaid(k, cardId)).sort().reverse();
+  const months = savedMonths(cardId);
   let left = roundM(amount); const parts = [];
   for (const ym of months) {
     if (left <= 0) break;
@@ -811,7 +837,7 @@ function viewResumen() {
   // Salidas por categoría (efectivo + cuotas que vencen)
   const byCat = {};
   for (const t of c.cashTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
-  for (const t of c.reservedTx) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
+  for (const t of c.reservedTx) { byCat[t.category] = (byCat[t.category] || 0) + t.amount; const it = txInterest(t); if (it) byCat['Intereses de tarjeta'] = (byCat['Intereses de tarjeta'] || 0) + it; }
   for (const [cat, v] of Object.entries(c.uncoveredByCat)) if (v > 0.005) byCat[cat] = (byCat[cat] || 0) + v;
   if (c.boxIn) byCat['Guardado en cajitas'] = c.boxIn;
   if (c.loanPay) byCat['Pagos de préstamos'] = c.loanPay;
@@ -942,6 +968,7 @@ function txRow(t) {
     const first = firstBillingYM(t.date, card);
     meta += ` · <span style="color:${card.color}">${esc(card.name)}</span>`;
     meta += t.installments > 1 ? ` · ${t.installments} cuotas desde ${monthLabel(first, true)}` : ` · se paga en ${monthLabel(first, true)}`;
+    if (t.installments > 1) meta += txMonthlyRate(t) ? ` · <span class="text-rose-300/90">con intereses ${rateLabel(t)} · total ${fmt(txTotal(t))}</span>` : ' · sin intereses';
     meta += t.reserveNow ? ' · <span class="text-emerald-400/90">apartado</span>' : ' · <span class="text-zinc-400">a crédito</span>';
   } else if (!isInc) meta += ' · Efectivo/Débito';
   if (t.fixedId) meta += ' · <span class="text-amber-400/80">fijo</span>';
@@ -1000,7 +1027,7 @@ function viewTarjetas() {
       .slice().sort((a, b) => a.tx.date.localeCompare(b.tx.date))
       .map(e => `<div class="flex items-center justify-between gap-3 py-2 text-sm">
         <div class="min-w-0"><div class="truncate text-zinc-200">${esc(e.tx.description || e.tx.category)}</div>
-        <div class="text-[11px] text-zinc-500">Compra ${fmtDate(e.tx.date, true)}${e.total > 1 ? ` · cuota ${e.n}/${e.total}` : ''}</div>
+        <div class="text-[11px] text-zinc-500">Compra ${fmtDate(e.tx.date, true)}${e.total > 1 ? ` · cuota ${e.n}/${e.total}` : ''}${e.interest ? ` · <span class="text-rose-300/90">capital ${fmt(e.capital)} + interés ${fmt(e.interest)}</span>` : e.total > 1 ? ' · sin intereses' : ''}</div>
         ${e.tx.reserveNow ? `<span class="mt-1 inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300"><i data-lucide="shield-check"></i>Respaldado / Ya apartado en ${monthLabel(e.tx.date.slice(0, 7), true)}</span>` : '<span class="mt-1 inline-flex rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">A crédito · se resta este mes</span>'}</div>
         <div class="num shrink-0 text-zinc-100">${fmt(e.amount)}</div></div>`).join('')
       : `<p class="py-2 text-sm text-zinc-500">Sin cargos para este mes.</p>`;
@@ -1347,13 +1374,16 @@ function openTxSheet(tx) {
     ? { ...tx, amountStr: amountToInput(tx.amount), isEdit: true }
     : { id: null, type: 'expense', amountStr: '', description: '', category: 'Alimentación', date: defDate, method: 'cash', installments: 1, reserveNow: true, isEdit: false };
   if (tx) txf.reserveNow = tx.method === 'cash' ? true : tx.reserveNow === true;
+  txf.withInterest = !!(tx && num(tx.rate) > 0);
+  txf.rateStr = tx && num(tx.rate) > 0 ? String(tx.rate).replace('.', ',') : '';
+  txf.rateType = tx && tx.rateType === 'ea' ? 'ea' : 'mv';
   openSheet('<div id="txf"></div>', {
     title: tx ? 'Editar movimiento' : 'Nuevo movimiento',
     onMount: () => {
       renderTxForm();
       const r = $('#txf');
       r.addEventListener('input', () => { syncTxf(); updateTxPreview(); });
-      r.addEventListener('change', () => { syncTxf(); updateTxPreview(); });
+      r.addEventListener('change', e => { syncTxf(); if (e.target.id === 'tx-inst') renderTxForm(); else updateTxPreview(); });
       if (!tx) { const a = $('#tx-amount'); a && a.focus({ preventScroll: true }); }
     },
   });
@@ -1365,6 +1395,14 @@ function syncTxf() {
   if (d) txf.description = d.value;
   if (dt) txf.date = dt.value;
   if (ins) txf.installments = parseInt(ins.value) || 1;
+  const rt = $('#tx-rate', r); if (rt) txf.rateStr = rt.value;
+}
+const parseRate = s => { const v = parseFloat(String(s || '').replace(/\s|%/g, '').replace(',', '.')); return Number.isFinite(v) ? v : 0; };
+/** Copia del formulario como movimiento, para calcular cuotas con o sin intereses. */
+function txfAsTx(amount) {
+  const t = { amount, date: txf.date, method: txf.method, installments: clamp(parseInt(txf.installments) || 1, 1, 36) };
+  if (txf.withInterest && t.installments > 1) { t.rate = parseRate(txf.rateStr); t.rateType = txf.rateType; }
+  return t;
 }
 function renderTxForm() {
   const r = $('#txf'); if (!r) return;
@@ -1413,6 +1451,22 @@ function renderTxForm() {
         <span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>
       </div>` : ''}
     </div>
+    ${isCard && +txf.installments > 1 ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5">
+      <span class="${labelCls}">Intereses de las cuotas</span>
+      <div class="flex gap-1 rounded-xl bg-zinc-800/60 p-1">
+        <button data-act="txInt" data-v="0" class="press flex-1 rounded-lg py-2 text-sm font-semibold ${!txf.withInterest ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40' : 'text-zinc-400'}">Sin intereses</button>
+        <button data-act="txInt" data-v="1" class="press flex-1 rounded-lg py-2 text-sm font-semibold ${txf.withInterest ? 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40' : 'text-zinc-400'}">Con intereses</button>
+      </div>
+      ${txf.withInterest ? `<div class="mt-3 flex items-end gap-2">
+        <div class="flex-1"><label class="${labelCls}" for="tx-rate">Tasa de interés</label>
+          <div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><input id="tx-rate" inputmode="decimal" autocomplete="off" class="num w-full bg-transparent py-2.5 outline-none" placeholder="${txf.rateType === 'ea' ? '26,5' : '1,98'}" value="${esc(txf.rateStr)}"><span class="text-zinc-500">%</span></div></div>
+        <div class="flex gap-1 rounded-xl bg-zinc-800/60 p-1">
+          <button data-act="txRateType" data-v="mv" class="press rounded-lg px-2.5 py-2 text-xs font-semibold ${txf.rateType === 'mv' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">Mensual</button>
+          <button data-act="txRateType" data-v="ea" class="press rounded-lg px-2.5 py-2 text-xs font-semibold ${txf.rateType === 'ea' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">Anual E.A.</button>
+        </div>
+      </div>
+      <p class="mt-1.5 text-[11px] leading-snug text-zinc-500">Búscala en el extracto o en la app del banco (tasa M.V. o E.A.). Cada cuota = abono a capital + interés sobre lo que aún debes.</p>` : ''}
+    </div>` : ''}
     <div id="tx-preview" class="mt-3 rounded-xl bg-zinc-950/70 p-3 text-xs text-zinc-400 ring-1 ring-zinc-800"></div>
     ${isCard ? `<div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5">
       <div class="flex items-start justify-between gap-3">
@@ -1452,20 +1506,24 @@ function updateTxPreview() {
   const day = +txf.date.slice(8, 10);
   const cut = Math.min(dts.cutDay, dim(ym));
   const before = day <= cut;
-  const per = amount > 0 ? splitAmount(roundM(amount), n) : null;
+  const ftx = txfAsTx(roundM(amount)), rateOn = txf.withInterest && n > 1;
+  const sch = amount > 0 ? schedule(ftx, card) : null, per = sch ? sch.map(e => e.amount) : null;
+  const interestTot = sch ? roundM(sum(sch, e => e.interest)) : 0;
+  const rateInfo = !rateOn ? '' : !(parseRate(txf.rateStr) > 0) ? '<br><span class="text-amber-300">Escribe la tasa para calcular los intereses.</span>'
+    : sch ? `<br>Intereses: <b class="num text-rose-300">${fmt(interestTot)}</b> · total a pagar <b class="num text-zinc-200">${fmt(roundM(amount + interestTot))}</b>${txf.rateType === 'ea' ? ` <span class="text-zinc-500">(${String(+(txMonthlyRate(ftx) * 100).toFixed(2)).replace('.', ',')}% mensual)</span>` : ` <span class="text-zinc-500">(${String(+((Math.pow(1 + txMonthlyRate(ftx), 12) - 1) * 100).toFixed(1)).replace('.', ',')}% E.A.)</span>`}` : '';
   p.innerHTML = `
     <div class="flex items-start gap-2"><span class="mt-0.5 text-violet-400"><i data-lucide="scissors"></i></span>
     <div>En ${monthLabel(ym, true)}, <b class="text-zinc-200">${esc(card.name)}</b> corta el día ${dts.cutDay} y se paga el día ${dts.dueDay}${dts.isCustom ? ' <span class="text-amber-300">(ajustado este mes)</span>' : ''}.<br>
     <span class="text-zinc-500">${billingRuleText(dts)}</span><br>
     Compra del día ${day} → <b class="${before ? 'text-emerald-300' : 'text-amber-300'}">${before ? 'antes/igual al corte' : 'después del corte'}</b> → primer pago en <b class="text-violet-300">${monthLabel(first)}</b>${n > 1 ? ` · último en <b class="text-zinc-200">${monthLabel(ymAdd(first, n - 1))}</b>` : ''}.
-    ${per ? `<br>${n > 1 ? `${n} cuotas de <b class="num text-zinc-200">${fmt(per[0])}</b>${per[n - 1] !== per[0] ? ` (última ${fmt(per[n - 1])})` : ''}` : `Valor: <b class="num text-zinc-200">${fmt(per[0])}</b>`}` : ''}</div></div>`;
+    ${per ? `<br>${n > 1 ? (interestTot ? `Primera cuota <b class="num text-zinc-200">${fmt(per[0])}</b> · última <b class="num text-zinc-200">${fmt(per[n - 1])}</b> (bajan cada mes)` : `${n} cuotas de <b class="num text-zinc-200">${fmt(per[0])}</b>${per[n - 1] !== per[0] ? ` (última ${fmt(per[n - 1])})` : ''}`) : `Valor: <b class="num text-zinc-200">${fmt(per[0])}</b>`}` : ''}${rateInfo}</div></div>`;
   const ri = $('#tx-reserve-info');
   if (ri) {
     const c = monthCalc(ym, txf.id || undefined);
-    const amt = amount > 0 ? roundM(amount) : 0;
+    const amt = amount > 0 ? txTotal({ ...ftx, method: card.id }) : 0;
     let h = `<div class="flex items-center justify-between rounded-xl bg-zinc-900 px-3 py-2 text-xs"><span class="text-zinc-400">Saldo real libre actual · ${monthLabel(ym, true)}</span><b class="num ${c.free < 0 ? 'text-rose-400' : 'text-emerald-300'}">${fmt(c.free)}</b></div>`;
     if (txf.reserveNow) {
-      if (amt > 0) h += `<div class="mt-2 flex items-center justify-between px-1 text-xs"><span class="text-zinc-500">Después de apartar esta compra</span><b class="num ${c.free - amt < 0 ? 'text-rose-400' : 'text-zinc-200'}">${fmt(c.free - amt)}</b></div>`;
+      if (amt > 0) h += `<div class="mt-2 flex items-center justify-between px-1 text-xs"><span class="text-zinc-500">Después de apartar esta compra${interestTot ? ' (con intereses)' : ''}</span><b class="num ${c.free - amt < 0 ? 'text-rose-400' : 'text-zinc-200'}">${fmt(c.free - amt)}</b></div>`;
       if (amt > 0 && amt > c.free) h += `<div class="mt-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2.5 text-xs font-medium text-rose-200">⚠️ No te alcanza con tu capital disponible este mes (te faltarían ${fmt(amt - c.free)})</div>`;
     } else {
       h += `<div class="mt-2 px-1 text-[11px] text-zinc-500">Sin apartar: cada cuota se restará del saldo libre del mes en que vence (desde ${monthLabel(first)}).</div>`;
@@ -1490,12 +1548,17 @@ async function saveTx() {
     createdAt: txf.createdAt || Date.now(),
   };
   if (txf.fixedId) t.fixedId = txf.fixedId;
+  if (method !== 'cash' && t.installments > 1 && txf.withInterest) {
+    const rate = parseRate(txf.rateStr);
+    if (!(rate > 0) || rate > (txf.rateType === 'ea' ? 400 : 15)) { shake($('#tx-rate')); toast(rate > 0 ? 'Revisa la tasa: parece muy alta' : 'Escribe la tasa de interés', 'error'); return; }
+    t.rate = rate; t.rateType = txf.rateType;
+  }
   if (method !== 'cash') {
     t.reserveNow = !!txf.reserveNow;
     if (t.reserveNow) {
-      const c = monthCalc(t.date.slice(0, 7), txf.id || undefined);
-      if (amount > c.free) {
-        const ok = await confirmDialog('Capital insuficiente', `⚠️ No te alcanza con tu capital disponible en ${monthLabel(t.date.slice(0, 7))}: te faltarían <b>${fmt(amount - c.free)}</b>. ¿Guardar la compra de todas formas?`, 'Guardar igual', true);
+      const c = monthCalc(t.date.slice(0, 7), txf.id || undefined), need = txTotal(t);
+      if (need > c.free) {
+        const ok = await confirmDialog('Capital insuficiente', `⚠️ No te alcanza con tu capital disponible en ${monthLabel(t.date.slice(0, 7))}: te faltarían <b>${fmt(need - c.free)}</b>. ¿Guardar la compra de todas formas?`, 'Guardar igual', true);
         if (!ok) return;
       }
     }
@@ -1677,7 +1740,9 @@ function openMoveSheet(kind, id, type) {
   if (!box && !card) return;
   const avail = isCard ? savedPendingFor(id) : boxBalance(box);
   if (type === 'out' && avail <= 0) { toast(isCard ? 'No hay dinero guardado a mano en esta cajita' : 'La cajita está vacía', 'error'); return; }
-  mf = { kind, id, type, avail };
+  const outMonths = isCard && type === 'out' ? savedMonths(id) : [];
+  mf = { kind, id, type, avail, from: outMonths[0] || '' };
+  if (outMonths.length) mf.avail = roundM(num(state.cardSaved[mf.from][id]));
   const name = isCard ? 'cajita ' + card.name : box.name;
   const next = isCard ? nextPayYM(card) : null;
   const monthOpts = isCard ? Array.from({ length: 7 }, (_, k) => { const ym = ymAdd(todayYM(), k), i = cardMonthInfo(card, ym); return `<option value="${ym}" ${ym === next ? 'selected' : ''}>${monthLabel(ym)}${i.due > 0 ? ` · pago ${fmt(i.due)}${i.paid ? ' (pagado)' : ''}` : ''}</option>`; }).join('') : '';
@@ -1691,7 +1756,9 @@ function openMoveSheet(kind, id, type) {
     ${type === 'out' ? `<button data-act="mvAll" class="press mt-2 rounded-lg bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300">Sacar todo (${fmt(avail)})</button>` : ''}
     ${isCard && type === 'in' ? `<label class="${labelCls} mt-4" for="mv-for">Para el pago de</label><div class="relative"><select id="mv-for" class="${inputCls} pr-8">${monthOpts}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>
       <p class="mt-1 text-[11px] text-zinc-500">Se suma al “Ya guardado” de ese pago y deja de restarse de tu saldo libre cuando vence.</p>` : ''}
-    ${isCard && type === 'out' ? '<p class="mt-2 text-[11px] text-zinc-500">Solo sale lo guardado a mano. Lo de compras apartadas se usa al pagar la tarjeta.</p>' : ''}
+    ${isCard && type === 'out' ? `<label class="${labelCls} mt-4" for="mv-from">Sale de lo guardado para el pago de</label><div class="relative"><select id="mv-from" class="${inputCls} pr-8">${outMonths.map(ym => `<option value="${ym}">${monthLabel(ym)} · guardado ${fmt(state.cardSaved[ym][id])}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>
+      <div id="mv-impact" class="mt-2 rounded-xl bg-zinc-950/70 p-3 text-xs text-zinc-400 ring-1 ring-zinc-800"></div>
+      <p class="mt-2 text-[11px] text-zinc-500">Solo sale lo guardado a mano. Lo de compras apartadas se usa al pagar la tarjeta.</p>` : ''}
     <div class="mt-4 grid grid-cols-2 gap-3">
       <div><label class="${labelCls}" for="mv-date">Fecha</label><input id="mv-date" type="date" class="${inputCls}" value="${todayStr()}"></div>
       <div><label class="${labelCls}" for="mv-note">Nota</label><input id="mv-note" maxlength="60" class="${inputCls}" placeholder="Opcional"></div>
@@ -1702,7 +1769,21 @@ function openMoveSheet(kind, id, type) {
       <span class="block text-[11px] text-zinc-500">${type === 'in' ? 'Se resta del saldo del mes de la fecha. Desmárcalo si esa plata ya estaba aparte.' : 'Se suma al disponible del mes de la fecha. Desmárcalo si la gastaste directo desde la cajita.'}</span></span>
     </label>
     <button data-act="saveMove" class="press mt-5 w-full rounded-2xl ${type === 'in' ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-100 text-zinc-900'} py-3.5 text-base font-semibold">${type === 'in' ? 'Guardar en la cajita' : 'Sacar de la cajita'}</button>`,
-    { title: (type === 'in' ? 'Guardar en ' : 'Sacar de ') + esc(name), onMount: () => { const a = $('#mv-amount'); if (a) a.focus({ preventScroll: true }); } });
+    { title: (type === 'in' ? 'Guardar en ' : 'Sacar de ') + esc(name), onMount: () => {
+      const a = $('#mv-amount'); if (a) a.focus({ preventScroll: true });
+      if (isCard && type === 'out') {
+        const sel = $('#mv-from'), btn = $('[data-act=mvAll]');
+        const upd = () => {
+          mf.from = sel.value; mf.avail = roundM(num(state.cardSaved[mf.from] && state.cardSaved[mf.from][id]));
+          if (btn) btn.textContent = `Sacar todo (${fmt(mf.avail)})`;
+          const amt = Math.min(Math.max(0, roundM(parseAmount(a.value))), mf.avail), i = cardMonthInfo(card, mf.from), after = uncoveredAfterTake(card, mf.from, amt);
+          $('#mv-impact').innerHTML = `Pago de <b class="text-zinc-200">${monthLabel(mf.from)}</b>: ${fmt(i.due)}<br>`
+            + `Te falta cubrir <b class="num text-zinc-200">${fmt(i.uncoveredDue)}</b> → <b class="num ${after > i.uncoveredDue ? 'text-rose-300' : 'text-zinc-200'}">${fmt(after)}</b>`
+            + (after > i.uncoveredDue ? `<br><span class="text-rose-300/90">Esos ${fmt(roundM(after - i.uncoveredDue))} se vuelven a restar de tu saldo libre de ${monthLabel(mf.from)}.</span>` : amt > 0 ? '<br><span class="text-zinc-500">Era un sobrante: no cambia lo que debes.</span>' : '');
+        };
+        sel.addEventListener('change', upd); a.addEventListener('input', upd); upd();
+      }
+    } });
 }
 function saveMove() {
   if (!mf) return;
@@ -1713,7 +1794,7 @@ function saveMove() {
   if (mf.kind === 'card') {
     const m = { id: uid(), cardId: mf.id, type: mf.type, amount, date, note, affects, forYm: '', parts: [] };
     if (mf.type === 'in') { m.forYm = $('#mv-for').value; addCardSaved(mf.id, m.forYm, amount); }
-    else m.parts = takeFromCardSaved(mf.id, amount);
+    else { const take = Math.min(amount, roundM(num(state.cardSaved[mf.from] && state.cardSaved[mf.from][mf.id]))); addCardSaved(mf.id, mf.from, -take); m.forYm = mf.from; m.parts = [{ ym: mf.from, amount: take }]; }
     state.cardBoxMoves.push(m);
   } else {
     boxById(mf.id).moves.push({ id: uid(), type: mf.type, amount, date, note, affects });
@@ -1786,7 +1867,7 @@ function renderLoanForm() {
   r.innerHTML = `
     <div class="flex gap-1 rounded-2xl bg-zinc-800/60 p-1">${segBtn('box', 'De una cajita')}${segBtn('person', 'De una persona')}</div>
     ${lf.source === 'box' ? (srcs.length ? `<label class="${labelCls} mt-4" for="lf-from">¿De qué cajita?</label>
-      <div class="relative"><select id="lf-from" class="${inputCls} pr-8">${srcs.map(x => `<option value="${x.v}" ${x.v === lf.from ? 'selected' : ''}>${esc(x.label)} · ${fmt(x.avail)}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>`
+      <div class="relative"><select id="lf-from" class="${inputCls} pr-8">${srcs.map(x => `<option value="${x.v}" ${x.v === lf.from ? 'selected' : ''}>${esc(x.label)} · ${fmt(x.avail)}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>${srcs.some(x => x.v.startsWith('card:')) ? '<p class="mt-1.5 text-[11px] leading-snug text-zinc-500">Si sale de la cajita de una tarjeta, se toma de lo guardado para el pago más cercano: ese pago queda con más por cubrir y se resta de tu saldo libre de ese mes.</p>' : ''}`
       : '<p class="mt-4 rounded-xl bg-zinc-950/60 p-3 text-sm text-zinc-400 ring-1 ring-zinc-800">No tienes cajitas con dinero. Guarda primero en una cajita o elige “De una persona”.</p>')
     : `<label class="${labelCls} mt-4" for="lf-lender">¿Quién te prestó?</label><input id="lf-lender" maxlength="40" class="${inputCls}" placeholder="Ej. Mamá, Andrés, el banco" value="${esc(lf.lender)}">`}
     <label class="${labelCls} mt-4" for="lf-amount">¿Cuánto?</label>
@@ -2126,10 +2207,12 @@ function exportExcel() {
         'Descripción': t.description, 'Categoría': t.category, 'Método de pago': card ? card.name : 'Efectivo/Débito',
         'Cuotas': t.installments || 1, 'Primer pago tarjeta': card ? monthLabel(firstBillingYM(t.date, card)) : '',
         'Apartado inmediato': card ? (t.reserveNow ? 'Sí' : 'No') : '',
+        'Intereses': card && t.installments > 1 ? (txMonthlyRate(t) ? 'Con intereses ' + rateLabel(t) : 'Sin intereses') : '',
         'Gasto fijo': t.fixedId ? 'Sí' : '', 'Monto': t.type === 'income' ? t.amount : -t.amount,
+        'Intereses totales': card ? -txInterest(t) : '', 'Total a pagar': t.type === 'income' ? t.amount : -txTotal(t),
       };
     });
-    addSheet(wb, movs, 'Movimientos', ['Monto']);
+    addSheet(wb, movs, 'Movimientos', ['Monto','Intereses totales','Total a pagar']);
 
     const cuotas = allEntries().slice().sort((a, b) => a.ym.localeCompare(b.ym) || a.card.name.localeCompare(b.card.name)).map(e => {
       const dCompra = getCardDates(e.card, e.tx.date.slice(0, 7)), dPago = getCardDates(e.card, e.ym);
@@ -2137,7 +2220,7 @@ function exportExcel() {
         'Tarjeta': e.card.name, 'Cupo total': e.card.limit, 'Corte (mes de compra)': dCompra.cutDay, 'Día límite pago (mes de pago)': dPago.dueDay,
         'Fechas ajustadas': dCompra.isCustom || dPago.isCustom ? 'Sí' : 'No',
         'Mes de pago': monthLabel(e.ym), 'Clave mes': e.ym, 'Fecha compra': e.tx.date, 'Descripción': e.tx.description,
-        'Cuota': `${e.n}/${e.total}`, 'Valor cuota': e.amount, 'Apartado inmediato': e.tx.reserveNow ? 'Sí' : 'No',
+        'Cuota': `${e.n}/${e.total}`, 'Valor cuota': e.amount, 'Capital': e.capital, 'Interés': e.interest, 'Apartado inmediato': e.tx.reserveNow ? 'Sí' : 'No',
         'Ya guardado aparte (pago del mes)': roundM(num(state.cardSaved[e.ym] && state.cardSaved[e.ym][e.card.id])),
         'Estado': isPaid(e.ym, e.card.id) ? 'Pagada' : 'Pendiente',
       };
@@ -3243,6 +3326,8 @@ const actions = {
   txCat(el) { syncTxf(); txf.category = el.dataset.v; renderTxForm(); },
   txMethod(el) { syncTxf(); txf.method = el.dataset.v; renderTxForm(); },
   txReserve() { syncTxf(); txf.reserveNow = !txf.reserveNow; renderTxForm(); },
+  txInt(el) { syncTxf(); txf.withInterest = el.dataset.v === '1'; renderTxForm(); if (txf.withInterest && !txf.rateStr) { const r = $('#tx-rate'); r && r.focus({ preventScroll: true }); } },
+  txRateType(el) { syncTxf(); txf.rateType = el.dataset.v === 'ea' ? 'ea' : 'mv'; renderTxForm(); },
   cardDates(el) { const c = cardById(el.dataset.id); if (c) openCardDatesSheet(c); },
   saveCardDates,
   resetCardDates(el) { clearCardDates(el.dataset.id, ui.ym); save(); closeSheet(); render(); toast('Fechas base restauradas'); },

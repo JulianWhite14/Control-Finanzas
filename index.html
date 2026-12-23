@@ -20,8 +20,8 @@
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: none;
   }
-  input, select, textarea, button { font: inherit; }
-  input, select, textarea { font-size: 16px; }
+  /* en la capa base, para que los tamaños de cada botón y campo sí se apliquen */
+  @layer base { input, select, textarea, button { font: inherit; } input, select, textarea { font-size: 16px; } }
   .num { font-variant-numeric: tabular-nums; }
   .no-scrollbar::-webkit-scrollbar { display: none; }
   .no-scrollbar { scrollbar-width: none; }
@@ -249,6 +249,8 @@ function defaultState() {
     cards: [],       // {id,name,color,limit,cutDay,dueDay}
     transactions: [],// {id,type,amount,description,category,date,method,installments,fixedId,createdAt}
     cardPaid: {},    // 'YYYY-MM': { cardId: true }
+    quick: [],       // gastos rápidos: {id,description,amount (0 = preguntar),category,method,reserveNow}
+    cardChecks: {},  // última vez que cada tarjeta cuadró con el banco: { cardId: {date, bank} }
     fixed: [],       // {id,description,amount,category,method,day}
     cardDates: {},   // 'YYYY-MM': { cardId: {cutDay,dueDay} }  (ajustes por mes)
     cardSaved: {},   // 'YYYY-MM': { cardId: monto }  (dinero ya guardado aparte para ese pago)
@@ -404,6 +406,15 @@ function sanitize(o) {
         })),
       };
     });
+  }
+  if (Array.isArray(o.quick)) {
+    d.quick = o.quick.filter(q => q && String(q.description || '').trim()).map(q => {
+      const method = cardIds.has(String(q.method)) ? String(q.method) : 'cash';
+      return { id: String(q.id || uid()), description: String(q.description).trim().slice(0, 40), amount: Math.max(0, num(q.amount)), category: expenseCat(q.category), method, reserveNow: method !== 'cash' && q.reserveNow === true };
+    });
+  }
+  if (o.cardChecks && typeof o.cardChecks === 'object') {
+    for (const cid of Object.keys(o.cardChecks)) { const v = o.cardChecks[cid]; if (cardIds.has(cid) && v && isValidDate(v.date)) d.cardChecks[cid] = { date: v.date, bank: Math.max(0, num(v.bank)) }; }
   }
   if (Array.isArray(o.fixed)) {
     d.fixed = o.fixed.filter(f => f && num(f.amount) > 0).map(f => ({
@@ -944,7 +955,7 @@ function viewResumen() {
   </div>` : '';
   const owedMe = roundM(sum(shareKids(), k => shareInfo(k).left));
   const owedCard = owedMe > 0 ? `<button data-act="boxSeg" data-v="loans" class="press flex w-full items-center justify-between gap-3 rounded-2xl border border-sky-500/25 bg-sky-500/[.07] p-3.5 text-left"><span class="flex items-center gap-2 text-sm text-sky-200"><i data-lucide="users"></i>Te deben de compras compartidas</span><span class="num text-lg font-semibold text-sky-300">${fmt(owedMe)}</span></button>` : '';
-  return hero + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + boxesCard + owedCard + breakdown + proj + cardsHtml + catSection;
+  return hero + quickBar(false) + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + boxesCard + owedCard + breakdown + proj + cardsHtml + catSection;
 }
 function animateBars() { $$('.bar-fill[data-w]').forEach(el => { el.style.width = clamp(num(el.dataset.w), 0, 100) + '%'; }); }
 function fmtUnits(w) {
@@ -1026,7 +1037,7 @@ function viewMovs() {
     }).join('');
     listHtml = `<div class="space-y-4">${listHtml}</div>`;
   }
-  return filters + totals + fixedBox + listHtml;
+  return quickBar(true) + filters + totals + fixedBox + listHtml;
 }
 function txRow(t) {
   const ci = catInfo(t.category, t.type);
@@ -1152,6 +1163,7 @@ function viewTarjetas() {
           ${dueBadge(info)}
         </div>
         ${info.used > 0 ? `<button data-act="cardPay" data-id="${card.id}" class="press mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-violet-500/15 py-2.5 text-sm font-semibold text-violet-200 ring-1 ring-violet-500/30"><i data-lucide="hand-coins"></i>Abonar a la tarjeta</button>` : ''}
+        <button data-act="cardCheck" data-id="${card.id}" class="press mt-2 flex w-full items-center justify-between gap-2 rounded-xl bg-zinc-800/50 px-3 py-2.5 text-xs text-zinc-200"><span class="flex items-center gap-2"><i data-lucide="scale"></i>Cuadrar con el banco</span><span class="${state.cardChecks[card.id] ? 'text-emerald-300/90' : 'text-zinc-500'}">${state.cardChecks[card.id] ? 'Cuadró el ' + fmtDate(state.cardChecks[card.id].date) : 'Sin revisar'}</span></button>
         ${abonos.length ? `<button data-act="cardPayList" data-id="${card.id}" class="press mt-2 flex w-full items-center justify-between rounded-xl bg-zinc-800/50 px-3 py-2 text-xs text-zinc-300"><span>${abonos.length} abono${abonos.length === 1 ? '' : 's'} · último ${fmt(abonos[0].amount)} el ${fmtDate(abonos[0].date)}</span><i data-lucide="chevron-right"></i></button>` : ''}
         <button data-act="toggleCardOpen" data-id="${card.id}" class="press mt-3 flex w-full items-center justify-between rounded-xl bg-zinc-800/50 px-3 py-2 text-xs text-zinc-300">
           <span>${info.entries.length} cargo${info.entries.length === 1 ? '' : 's'} en este pago</span>
@@ -1471,7 +1483,7 @@ function cardBoxSplit(c, i, nx) {
 
 /* ---------------- Formulario de movimiento ---------------- */
 let txf = null;
-function openTxSheet(tx) {
+function openTxSheet(tx, preset) {
   if (tx && tx.shareOf) tx = shareParent(tx) || tx;
   if (tx && tx.paybackOf) { const k = state.transactions.find(x => x.id === tx.paybackOf); if (k) { openSharePay(k); return; } }
   const kid = tx ? shareChild(tx.id) : null;
@@ -1485,6 +1497,7 @@ function openTxSheet(tx) {
   txf.withInterest = !!(tx && num(tx.rate) > 0);
   txf.rateStr = tx && num(tx.rate) > 0 ? String(tx.rate).replace('.', ',') : '';
   txf.rateType = tx && tx.rateType === 'ea' ? 'ea' : 'mv';
+  if (!tx && preset) Object.assign(txf, preset);
   openSheet('<div id="txf"></div>', {
     title: tx ? 'Editar movimiento' : 'Nuevo movimiento',
     onMount: () => {
@@ -1603,6 +1616,7 @@ function renderTxForm() {
       <div id="tx-reserve-info" class="mt-3"></div>
     </div>` : ''}
     <button data-act="saveTx" class="press mt-4 w-full rounded-2xl bg-emerald-500 py-3.5 text-base font-semibold text-zinc-950 hover:bg-emerald-400">${txf.isEdit ? 'Guardar cambios' : 'Guardar'}</button>
+    ${txf.isEdit && exp && !txf.shared ? `<button data-act="quickFromTx" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl bg-zinc-800/70 py-3 text-sm font-medium text-zinc-200"><i data-lucide="zap"></i>Guardar como gasto rápido</button>` : ''}
     ${txf.isEdit ? `<button data-act="deleteTx" class="press mt-2 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-sm font-medium text-rose-400"><i data-lucide="trash-2"></i>Eliminar movimiento</button>` : ''}
   `;
   icons();
@@ -1687,6 +1701,10 @@ async function saveTx() {
     const card = cardById(method), sameBill = method === kid.method && t.installments === kid.installments && (!card || firstBillingYM(t.date, card) === firstBillingYM(kid.date, card));
     if (!shared || !sameBill) { toast('Ya registraste pagos de esta compra: bórralos primero en “Me pagaron / ver pagos”', 'error'); return; }
     if (others < kidGot) { shake($('#tx-mine-wrap')); toast(`Ya te pagaron ${fmt(kidGot)}: la parte de los demás no puede ser menor`, 'error'); return; }
+  }
+  if (!txf.id && exp) {
+    const d = findDup({ ...t, amount });
+    if (d && !(await confirmDialog('¿Ya la habías anotado?', `Ya tienes <b>${esc(d.description)}</b> por <b>${fmt(totalShared(d))}</b> del ${fmtDate(d.date, true)}${method !== 'cash' ? ' en la misma tarjeta' : ''}. Si es otra compra, guárdala igual.`, 'Guardar igual'))) return;
   }
   if (method !== 'cash') {
     t.reserveNow = !!txf.reserveNow;
@@ -1801,6 +1819,181 @@ function saveCustomDay(el) {
   const mo = mset(ui.ym); mo.workDays = mo.workDays || {};
   mo.workDays[d] = note ? { amount, note } : { amount };
   save(); closeSheet(); render(); toast(`Día ${d}: ${fmt(amount)}`);
+}
+
+/* ---------------- Compras repetidas ---------------- */
+/** ¿Dos compras parecen la misma? Mismo total y método, con pocos días entre fechas o anotadas casi a la vez. */
+function looksSame(a, b) {
+  if (a.method !== b.method || Math.abs(totalShared(a) - totalShared(b)) >= 1) return false;
+  if (a.method === 'cash') return a.date === b.date && fold(a.description) === fold(b.description);
+  return Math.abs(dayDiff(a.date, b.date)) <= 7 || Math.abs(num(a.createdAt) - num(b.createdAt)) <= 3 * 864e5;
+}
+const findDup = t => state.transactions.find(x => x.type === 'expense' && !x.shareOf && !x.fixedId && x.id !== t.id && looksSame(x, t));
+
+/* ---------------- Gastos rápidos ---------------- */
+let qf = null;
+const newQuickForm = q => q ? { ...q, amountStr: amountToInput(q.amount) } : { id: null, description: '', amountStr: '', category: 'Alimentación', method: 'cash', reserveNow: true };
+/** Gastos que repites, para ofrecerlos como botón. */
+function quickSuggest() {
+  const from = Date.now() - 45 * 864e5, g = {};
+  for (const t of state.transactions) {
+    if (t.type !== 'expense' || t.shareOf || t.fixedId || num(t.createdAt) < from || (t.installments || 1) > 1 || EXPENSE_CATS.some(c => fold(c.id) === fold(t.description) && c.id !== 'Transporte')) continue;
+    const k = fold(t.description) + '|' + t.method; (g[k] = g[k] || []).push(t);
+  }
+  const out = [];
+  for (const k of Object.keys(g)) {
+    const l = g[k], days = new Set(l.map(t => new Date(num(t.createdAt)).toDateString()));
+    if (days.size < 2 || state.quick.some(q => fold(q.description) + '|' + q.method === k)) continue;
+    const by = {}; l.forEach(t => { by[t.amount] = (by[t.amount] || 0) + 1; });
+    const top = Object.keys(by).sort((a, b) => by[b] - by[a])[0], fixedAmt = by[top] >= 2 ? +top : 0;
+    if (!fixedAmt && l.length < 3) continue;
+    const last = l.slice().sort((a, b) => num(b.createdAt) - num(a.createdAt))[0];
+    out.push({ key: k, n: l.length, description: last.description.slice(0, 40), amount: fixedAmt, category: last.category, method: last.method, reserveNow: last.reserveNow === true });
+  }
+  return out.sort((a, b) => b.n - a.n).slice(0, 3);
+}
+function quickBar(always) {
+  const sug = quickSuggest();
+  if (!state.quick.length && !sug.length && !always) return '';
+  const chip = q => { const ci = catInfo(q.category), card = q.method !== 'cash' ? cardById(q.method) : null;
+    return `<button data-act="quickAdd" data-id="${q.id}" class="press flex shrink-0 items-center gap-2 rounded-2xl border border-zinc-700 bg-zinc-900 py-2 pl-2 pr-3 text-left"><span class="grid h-8 w-8 place-items-center rounded-xl" style="background:${ci.color}26;color:${ci.color}"><i data-lucide="${ci.icon}"></i></span><span><span class="block max-w-[9rem] truncate text-xs font-medium text-zinc-100">${esc(q.description)}</span><span class="num block text-[11px] text-zinc-400">${q.amount > 0 ? fmt(q.amount) : 'Pide el monto'}${card ? ` · ${esc(card.name)}` : ''}</span></span></button>`; };
+  const last = ui.lastQuick && Date.now() - ui.lastQuick.at < 120000 ? state.transactions.find(t => t.id === ui.lastQuick.id) : null;
+  return `<div>
+    <div class="mb-2 flex items-center justify-between px-1"><h3 class="flex items-center gap-1.5 text-sm font-semibold text-zinc-300"><span class="text-amber-300"><i data-lucide="zap"></i></span>Gastos rápidos</h3><button data-act="openQuick" class="press rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300">${state.quick.length ? 'Editar' : 'Crear'}</button></div>
+    ${state.quick.length ? `<div class="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4">${state.quick.map(chip).join('')}</div>` : ''}
+    ${!state.quick.length && !sug.length ? '<p class="px-1 text-xs text-zinc-500">Crea botones para lo que compras seguido y anótalo en un toque.</p>' : ''}
+    ${last ? `<div class="mt-2 flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 ring-1 ring-emerald-500/20"><span class="min-w-0 truncate">Anotado: ${esc(last.description)} ${fmt(last.amount)}</span><button data-act="quickUndo" class="press shrink-0 font-semibold text-emerald-300 underline">Deshacer</button></div>` : ''}
+    ${sug.length ? `<div class="mt-2 flex flex-wrap items-center gap-1.5 px-1"><span class="text-[11px] text-zinc-500">Los repites, ¿los hago botón?</span>${sug.map(x => `<button data-act="quickSug" data-k="${esc(x.key)}" class="press rounded-full border border-dashed border-zinc-600 px-2.5 py-1 text-[11px] text-zinc-300">+ ${esc(x.description)}${x.amount ? ' ' + fmt(x.amount) : ''}</button>`).join('')}</div>` : ''}
+  </div>`;
+}
+async function quickAdd(id) {
+  const q = state.quick.find(x => x.id === id); if (!q) return;
+  const method = cardById(q.method) ? q.method : 'cash';
+  if (!(q.amount > 0)) { openTxSheet(null, { description: q.description, category: q.category, method, reserveNow: method === 'cash' ? true : q.reserveNow, date: todayStr() }); return; }
+  const t = { id: uid(), type: 'expense', amount: roundM(q.amount), description: q.description, category: q.category, date: todayStr(), method, installments: 1, createdAt: Date.now() };
+  if (method !== 'cash') {
+    t.reserveNow = q.reserveNow;
+    const free = monthCalc(todayYM()).free;
+    if (t.reserveNow && t.amount > free && !(await confirmDialog('Capital insuficiente', `⚠️ Te faltarían <b>${fmt(t.amount - free)}</b> para apartar esta compra. ¿Anotarla de todas formas?`, 'Anotar igual', true))) return;
+  }
+  state.transactions.push(t); ui.lastQuick = { id: t.id, at: Date.now() };
+  save(); render(); toast(`${q.description} ${fmt(t.amount)}${ui.ym !== todayYM() ? ` en ${monthLabel(todayYM(), true)}` : ''}`);
+}
+function openQuickSheet(q) { qf = newQuickForm(q); openSheet('<div id="quickf"></div>', { title: 'Gastos rápidos', onMount: renderQuickForm }); }
+function syncQf() { const r = $('#quickf'); if (!r) return; qf.description = $('#qk-desc', r).value; qf.amountStr = $('#qk-amount', r).value; qf.category = $('#qk-cat', r).value; qf.method = $('#qk-method', r).value; const c = $('#qk-res', r); if (c) qf.reserveNow = c.checked; }
+function renderQuickForm() {
+  const r = $('#quickf'); if (!r) return;
+  const opt = (v, l, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(l)}</option>`;
+  const list = state.quick.map(q => { const ci = catInfo(q.category), card = q.method !== 'cash' ? cardById(q.method) : null;
+    return `<div class="flex items-center gap-3 py-2.5"><div class="grid h-9 w-9 shrink-0 place-items-center rounded-xl" style="background:${ci.color}1f;color:${ci.color}"><i data-lucide="${ci.icon}"></i></div>
+      <div class="min-w-0 flex-1"><div class="truncate text-sm text-zinc-100">${esc(q.description)}</div><div class="truncate text-[11px] text-zinc-500">${esc(q.category)} · ${card ? esc(card.name) : 'Efectivo/Débito'}</div></div>
+      <div class="num text-sm text-zinc-200">${q.amount > 0 ? fmt(q.amount) : 'Pide monto'}</div>
+      <button data-act="editQuick" data-id="${q.id}" class="press grid h-8 w-8 place-items-center rounded-lg bg-zinc-800 text-zinc-300" aria-label="Editar"><i data-lucide="pencil"></i></button>
+      <button data-act="delQuick" data-id="${q.id}" class="press grid h-8 w-8 place-items-center rounded-lg bg-zinc-800 text-rose-400" aria-label="Eliminar"><i data-lucide="trash-2"></i></button></div>`; }).join('');
+  r.innerHTML = `${list ? `<div class="divide-y divide-zinc-800/70">${list}</div>` : ''}
+    <div class="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
+      <div class="mb-3 text-sm font-semibold text-zinc-300">${qf.id ? 'Editar gasto rápido' : 'Nuevo gasto rápido'}</div>
+      <input id="qk-desc" maxlength="40" class="${inputCls}" placeholder="Nombre (ej. Transporte)" value="${esc(qf.description)}">
+      <div class="mt-3 flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="qk-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-2.5 outline-none" placeholder="Monto" value="${esc(qf.amountStr)}"></div>
+      <p class="mt-1 text-[11px] text-zinc-500">Si el valor cambia cada vez, deja el monto vacío y te lo pregunta al tocar el botón.</p>
+      <div class="mt-3 grid grid-cols-2 gap-3"><select id="qk-cat" class="${inputCls}">${EXPENSE_CATS.map(c => opt(c.id, c.id, qf.category)).join('')}</select>
+        <select id="qk-method" class="${inputCls}">${opt('cash', 'Efectivo/Débito', qf.method)}${state.cards.map(c => opt(c.id, c.name, qf.method)).join('')}</select></div>
+      ${qf.method !== 'cash' ? `<label class="mt-3 flex items-center gap-3 text-sm text-zinc-200"><input id="qk-res" type="checkbox" ${qf.reserveNow ? 'checked' : ''} class="h-5 w-5 shrink-0 accent-emerald-500">Apartar de mi saldo al anotarlo</label>` : ''}
+      <div class="mt-3 flex gap-2">${qf.id ? '<button data-act="openQuick" class="press flex-1 rounded-xl bg-zinc-800 py-2.5 text-sm text-zinc-300">Cancelar</button>' : ''}
+        <button data-act="saveQuick" class="press flex-1 rounded-xl bg-amber-500 py-2.5 text-sm font-semibold text-zinc-950">${qf.id ? 'Guardar' : 'Crear botón'}</button></div>
+    </div>`;
+  $('#qk-method', r).addEventListener('change', () => { syncQf(); renderQuickForm(); });
+  icons();
+}
+function saveQuick() {
+  syncQf();
+  const description = qf.description.trim().slice(0, 40), raw = qf.amountStr.trim(), amount = raw === '' ? 0 : roundM(parseAmount(raw));
+  if (!description) { shake($('#qk-desc')); toast('Ponle un nombre', 'error'); return; }
+  if (!Number.isFinite(amount)) { shake($('#qk-amount')); toast('Monto inválido', 'error'); return; }
+  const method = cardById(qf.method) ? qf.method : 'cash', item = { id: qf.id || uid(), description, amount, category: qf.category, method, reserveNow: method !== 'cash' && !!qf.reserveNow };
+  const i = state.quick.findIndex(x => x.id === item.id);
+  if (i >= 0) state.quick[i] = item; else state.quick.push(item);
+  save(); qf = newQuickForm(); render(); renderQuickForm(); toast(i >= 0 ? 'Gasto rápido actualizado' : 'Botón creado');
+}
+
+/* ---------------- Cuadrar con el banco ---------------- */
+let ck = null;
+/** Monto copiado del banco: acepta 1.038.554,65 aunque la app no use centavos. */
+function parseBank(str) {
+  const t = String(str || '').replace(/[^\d.,]/g, ''); if (!t) return NaN;
+  const m = t.match(/[.,](\d{1,2})$/), int = (m ? t.slice(0, m.index) : t).replace(/\D/g, '');
+  return Number(int || 0) + (m ? Number('0.' + m[1]) : 0);
+}
+/** Compras con cuotas sin pagar de una tarjeta y lo que falta de cada una. */
+function owedRows(card) {
+  const map = new Map();
+  for (const e of allEntries()) {
+    if (e.card.id !== card.id || isPaid(e.ym, card.id)) continue;
+    const root = e.tx.shareOf ? shareParent(e.tx) || e.tx : e.tx;
+    const r = map.get(root.id) || { tx: root, out: 0, n: 0, total: totalShared(root) };
+    r.out += e.capital; if (e.tx === root) r.n++; map.set(root.id, r);
+  }
+  return [...map.values()].map(r => ({ ...r, out: roundM(r.out) })).sort((a, b) => b.tx.date.localeCompare(a.tx.date) || num(b.tx.createdAt) - num(a.tx.createdAt));
+}
+const CK_TOL = 100;
+function openCardCheck(card) {
+  if (!ck || ck.id !== card.id) ck = { id: card.id, bankStr: '', seen: new Set() };
+  openSheet(`
+    <label class="${labelCls}" for="ck-bank">Deuda total que muestra el banco hoy</label>
+    <div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="ck-bank" inputmode="decimal" autocomplete="off" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="Ej. 1.038.554,65" value="${esc(ck.bankStr)}"></div>
+    <p class="mt-1 text-[11px] text-zinc-500">En Nu es “Deuda total” y en Rappi “Saldo utilizado”.</p>
+    <div id="ck-res" class="mt-3"></div>
+    <div class="mt-4 mb-1 flex items-center justify-between"><span class="text-sm font-semibold text-zinc-200">Compras sin pagar</span><span id="ck-count" class="text-[11px] text-zinc-500"></span></div>
+    <p class="text-[11px] text-zinc-500">Abre el banco y toca cada una que veas allá. Lo que quede sin marcar es lo que hay que revisar.</p>
+    <div id="ck-list" class="mt-2"></div>`,
+    { title: 'Cuadrar ' + esc(card.name), onMount: () => { const i = $('#ck-bank'); i.addEventListener('input', () => { ck.bankStr = i.value; paintCkRes(); }); paintCkRes(); paintCkList(); if (!ck.bankStr) i.focus({ preventScroll: true }); } });
+}
+function ckSuggest(card, rows, bank) {
+  const diff = roundM(cardMonthInfo(card, todayYM()).used - bank), abs = Math.abs(diff), out = [];
+  const near = (a, b) => Math.abs(a - b) <= CK_TOL, name = r => `<b>${esc(r.tx.description)}</b> (${fmtDate(r.tx.date)}, ${fmt(r.total)})`;
+  const after = v => { const d = roundM(diff - v); return Math.abs(d) <= CK_TOL ? 'Si la borras, cuadra.' : d > 0 ? `Si la borras, te sobrarían ${fmt(d)}.` : `Si la borras, te faltarían ${fmt(-d)} por anotar.`; };
+  rows.forEach((a, i) => rows.slice(i + 1).forEach(b => { if (looksSame(a.tx, b.tx)) out.push({ t: `Posible repetida: ${name(a)} y ${name(b)}. ${after(a.out)}`, id: a.tx.id }); }));
+  if (diff > 0) {
+    // primero las que coinciden exacto; si no hay, las que se parecen (hasta 3 %)
+    const cand = rows.filter(r => !out.some(x => x.id === r.tx.id)).map(r => ({ r, d: Math.abs(r.out - abs) })).sort((x, y) => x.d - y.d);
+    const exact = cand.filter(x => x.d <= 1), one = (exact.length ? exact : cand.filter(x => x.d <= Math.max(CK_TOL, abs * 0.03))).slice(0, 3);
+    one.forEach(({ r }) => out.push({ t: `${name(r)} ${exact.length ? 'vale justo la diferencia' : 'vale casi lo mismo que la diferencia'}. ¿Sí aparece en el banco?`, id: r.tx.id }));
+    if (!one.length && !out.length) { let k = 0; for (let i = 0; i < rows.length && k < 2; i++) for (let j = i + 1; j < rows.length && k < 2; j++) if (Math.abs(rows[i].out + rows[j].out - abs) <= 1) { k++; out.push({ t: `${name(rows[i])} y ${name(rows[j])} suman la diferencia. Revisa si están en el banco.`, id: rows[i].tx.id }); } }
+    out.push({ t: 'Si ya le pagaste algo a la tarjeta, regístralo para que baje la deuda.', act: 'cardPay', label: 'Abonar' });
+  } else {
+    rows.filter(r => near(r.total, abs)).slice(0, 2).forEach(r => out.push({ t: `Falta justo lo que vale ${name(r)}. Puede que hayas anotado solo la mitad, o que hubo otra igual.`, id: r.tx.id }));
+    state.cardPays.filter(p => p.cardId === card.id && near(p.amount, abs)).slice(0, 1).forEach(p => out.push({ t: `Anotaste un abono de ${fmt(p.amount)} el ${fmtDate(p.date)}. Quizá el banco todavía no lo refleja.` }));
+    [todayYM(), ymAdd(todayYM(), -1)].forEach(ym => { const i = cardMonthInfo(card, ym); if (i.paid && near(i.due, abs)) out.push({ t: `Marcaste como pagado ${monthLabel(ym)} (${fmt(i.due)}). Quizá el banco todavía no lo refleja.` }); });
+    out.push({ t: `Te falta anotar una compra, o varias que suman ${fmt(abs)}.`, act: 'ckAdd', label: 'Agregar compra' });
+    out.push({ t: 'Si es algo que cobró el banco, anótalo como intereses o cuota de manejo.', act: 'ckFee', label: `Anotar ${fmt(abs)}` });
+  }
+  return { diff, list: out };
+}
+function paintCkRes() {
+  const card = cardById(ck.id), el = $('#ck-res'); if (!card || !el) return;
+  const bank = parseBank(ck.bankStr), used = cardMonthInfo(card, todayYM()).used;
+  if (!Number.isFinite(bank)) { el.innerHTML = `<div class="rounded-xl bg-zinc-950/70 p-3 text-sm text-zinc-400 ring-1 ring-zinc-800">Tu app dice que debes <b class="num text-zinc-100">${fmt(used)}</b>.</div>`; return; }
+  const { diff, list } = ckSuggest(card, owedRows(card), bank), ok = Math.abs(diff) <= CK_TOL;
+  el.innerHTML = `<div class="rounded-2xl p-4 ring-1 ${ok ? 'bg-emerald-500/10 ring-emerald-500/25' : 'bg-amber-500/10 ring-amber-500/25'}">
+      <div class="flex justify-between text-xs text-zinc-400"><span>Tu app</span><b class="num text-zinc-100">${fmt(used)}</b></div><div class="mt-0.5 flex justify-between text-xs text-zinc-400"><span>El banco</span><b class="num text-zinc-100">${fmt(bank)}</b></div>
+      <div class="mt-2 text-base font-bold ${ok ? 'text-emerald-300' : 'text-amber-300'}">${ok ? '¡Cuadra! ✓' : diff > 0 ? `Tu app tiene ${fmt(diff)} de más` : `A tu app le faltan ${fmt(-diff)}`}</div>
+      ${ok && Math.abs(diff) >= 1 ? `<div class="text-[11px] text-zinc-400">La diferencia de ${fmt(Math.abs(diff))} es por redondeo o centavos.</div>` : ''}
+    </div>
+    ${ok ? `<button data-act="ckDone" class="press mt-3 w-full rounded-2xl bg-emerald-500 py-3 font-semibold text-zinc-950">Guardar revisión de hoy</button>`
+      : `<div class="mt-3 space-y-2">${list.map(x => `<div class="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 text-xs leading-relaxed text-zinc-300">${x.t}${x.id || x.act ? `<button data-act="${x.act || 'editTx'}" data-id="${x.id || card.id}" class="press mt-2 block rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100">${x.label || 'Ver compra'}</button>` : ''}</div>`).join('')}</div>`}`;
+  icons();
+}
+function paintCkList() {
+  const card = cardById(ck.id), el = $('#ck-list'); if (!card || !el) return;
+  const rows = owedRows(card), used = cardMonthInfo(card, todayYM()).used, credit = roundM(sum(rows, r => r.out) - used), left = rows.filter(r => !ck.seen.has(r.tx.id));
+  $('#ck-count').textContent = rows.length ? (left.length ? `Sin marcar: ${left.length} · ${fmt(sum(left, r => r.out))}` : 'Todas marcadas ✓') : '';
+  el.innerHTML = rows.length ? `<div class="divide-y divide-zinc-800/70 rounded-2xl border border-zinc-800 bg-zinc-950/60">${rows.map(r => { const on = ck.seen.has(r.tx.id);
+    return `<div class="flex items-center gap-2 px-3 py-2.5 ${on ? 'opacity-50' : ''}"><button data-act="ckMark" data-id="${r.tx.id}" role="checkbox" aria-checked="${on}" class="press flex min-w-0 flex-1 items-center gap-3 text-left"><span class="grid h-6 w-6 shrink-0 place-items-center rounded-lg border ${on ? 'border-emerald-500 bg-emerald-500 text-zinc-950' : 'border-zinc-600'}">${on ? '<i data-lucide="check"></i>' : ''}</span>
+      <span class="min-w-0 flex-1"><span class="block truncate text-sm text-zinc-100">${esc(r.tx.description)}</span><span class="block truncate text-[11px] text-zinc-500">${fmtDate(r.tx.date)}${r.tx.installments > 1 ? ` · faltan ${r.n} de ${r.tx.installments} cuotas` : ''}</span></span>
+      <span class="num shrink-0 text-right text-sm text-zinc-100">${fmt(r.total)}${r.out !== r.total ? `<span class="block text-[10px] text-zinc-500">debes ${fmt(r.out)}</span>` : ''}</span></button>
+      <button data-act="editTx" data-id="${r.tx.id}" class="press grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-zinc-800 text-zinc-300" aria-label="Editar compra"><i data-lucide="pencil"></i></button></div>`; }).join('')}
+    ${credit > 0 ? `<div class="flex justify-between px-3 py-2.5 text-xs text-zinc-400"><span>Abonos que ya registraste</span><span class="num text-emerald-300">−${fmt(credit)}</span></div>` : ''}</div>` : '<p class="py-3 text-sm text-zinc-500">No tienes compras sin pagar en esta tarjeta.</p>';
+  icons();
 }
 
 /* ---------------- Compras compartidas: me pagaron ---------------- */
@@ -3676,6 +3869,24 @@ const actions = {
   txType(el) { syncTxf(); txf.type = el.dataset.v; txf.category = txf.type === 'income' ? INCOME_CATS[0].id : 'Alimentación'; renderTxForm(); },
   txCat(el) { syncTxf(); txf.category = el.dataset.v; renderTxForm(); },
   txMethod(el) { syncTxf(); txf.method = el.dataset.v; renderTxForm(); },
+  quickAdd(el) { quickAdd(el.dataset.id); },
+  quickUndo() { const id = ui.lastQuick && ui.lastQuick.id; state.transactions = state.transactions.filter(t => t.id !== id); ui.lastQuick = null; save(); render(); toast('Gasto deshecho'); },
+  quickSug(el) { const x = quickSuggest().find(q => q.key === el.dataset.k); if (!x) return; const { key, n, ...q } = x; state.quick.push({ id: uid(), ...q, reserveNow: q.method !== 'cash' && q.reserveNow }); save(); render(); toast('Botón creado'); },
+  openQuick() { openQuickSheet(null); },
+  editQuick(el) { const q = state.quick.find(x => x.id === el.dataset.id); if (q) openQuickSheet(q); },
+  async delQuick(el) { if (!(await confirmDialog('Eliminar gasto rápido', 'Se quita el botón. Los gastos que ya anotaste se conservan.', 'Eliminar', true))) return; state.quick = state.quick.filter(x => x.id !== el.dataset.id); save(); render(); openQuickSheet(null); },
+  saveQuick() { saveQuick(); },
+  quickFromTx() { syncTxf(); openQuickSheet(null); Object.assign(qf, { description: txf.description.slice(0, 40), amountStr: txf.amountStr, category: txf.category, method: txf.method, reserveNow: !!txf.reserveNow }); renderQuickForm(); },
+  cardCheck(el) { const c = cardById(el.dataset.id); if (c) openCardCheck(c); },
+  ckMark(el) { const id = el.dataset.id; if (ck.seen.has(id)) ck.seen.delete(id); else ck.seen.add(id); paintCkList(); },
+  ckDone() { state.cardChecks[ck.id] = { date: todayStr(), bank: parseBank(ck.bankStr) }; ck = null; save(); closeSheet(); render(); toast('Tarjeta cuadrada con el banco'); },
+  ckAdd() { const c = cardById(ck.id), d = roundM(parseBank(ck.bankStr) - cardMonthInfo(c, todayYM()).used); openTxSheet(null, { method: c.id, amountStr: amountToInput(d), date: todayStr(), reserveNow: false }); },
+  async ckFee() {
+    const c = cardById(ck.id), d = roundM(parseBank(ck.bankStr) - cardMonthInfo(c, todayYM()).used); if (!(d > 0)) return;
+    if (!(await confirmDialog('Intereses o cuota de manejo', `Se anotará un cargo de <b>${fmt(d)}</b> en ${esc(c.name)} con fecha de hoy. Se pagará en ${monthLabel(firstBillingYM(todayStr(), c))}.`, 'Anotar'))) return;
+    state.transactions.push({ id: uid(), type: 'expense', amount: d, description: 'Intereses o cuota de manejo', category: 'Otros', date: todayStr(), method: c.id, installments: 1, createdAt: Date.now(), reserveNow: false });
+    save(); render(); openCardCheck(c); toast('Cargo anotado');
+  },
   txShare() { syncTxf(); txf.shared = !txf.shared; renderTxForm(); if (txf.shared) { const m = $('#tx-mine'); m && m.focus({ preventScroll: true }); } },
   txSplit(el) { syncTxf(); const a = roundM(parseAmount(txf.amountStr)); if (!(a > 0)) { shake($('#tx-amount-wrap')); toast('Primero pon el total de la compra', 'error'); return; } txf.mineStr = amountToInput(roundM(a / +el.dataset.v)); renderTxForm(); },
   sharePay(el) { const k = state.transactions.find(x => x.id === el.dataset.id); if (k) openSharePay(k); },
@@ -3719,6 +3930,8 @@ const actions = {
     state.cards = state.cards.filter(c => c.id !== id);
     state.transactions = state.transactions.filter(t => t.method !== id);
     state.fixed.forEach(f => { if (f.method === id) f.method = 'cash'; });
+    state.quick.forEach(q => { if (q.method === id) { q.method = 'cash'; q.reserveNow = false; } });
+    delete state.cardChecks[id];
     Object.values(state.cardPaid).forEach(m => { delete m[id]; });
     Object.keys(state.cardDates).forEach(k => clearCardDates(id, k));
     Object.keys(state.cardSaved).forEach(k => setCardSaved(id, k, 0));

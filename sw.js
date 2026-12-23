@@ -5,7 +5,7 @@ const SCOPE = self.registration.scope;              // https://…/Control-Finan
 const PAGE = new URL('index.html', SCOPE).href;
 const SERVED = new URL('__servida', SCOPE).href;     // huella de la versión que tiene abierta la app
 const LOCAL = ['manifest.json', 'icono-192.png', 'icono-512.png'].map(f => new URL(f, SCOPE).href);
-const LIBS = ['https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js', 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2'];
+const LIBS = ['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2'];
 const LIB_HOSTS = ['cdn.jsdelivr.net', 'cdnjs.cloudflare.com'];
 
 const hash = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -36,18 +36,21 @@ function refresh() {
   })().finally(() => { busy = null; }));
 }
 
+/* Responde con lo guardado al instante; la huella de lo que se abrió se calcula después. */
+let served = Promise.resolve();
 async function page() {
   const c = await caches.open(CACHE), hit = await c.match(PAGE);
-  let text;
-  if (hit) text = await hit.text();
-  else {
+  let res = hit;
+  if (!hit) {
     const r = await fetch(PAGE, { cache: 'no-store' });
     if (!r.ok) return r;
-    text = await r.text();
-    if (isApp(text)) await c.put(PAGE, new Response(text, { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+    const text = await r.text();
+    res = new Response(text, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    if (isApp(text)) await c.put(PAGE, res.clone());
   }
-  await c.put(SERVED, new Response(await hash(text)));
-  return new Response(text, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  const copy = res.clone();
+  served = copy.text().then(hash).then(h => c.put(SERVED, new Response(h))).catch(() => {});
+  return res;
 }
 
 self.addEventListener('fetch', e => {
@@ -56,8 +59,9 @@ self.addEventListener('fetch', e => {
   if (req.mode === 'navigate') {
     const root = new URL(SCOPE).pathname;
     if (url.origin === location.origin && (url.pathname === root || url.pathname === root + 'index.html')) {
-      e.respondWith(page());
-      e.waitUntil(refresh().catch(() => {}));      // así una versión dañada nunca se queda pegada
+      const res = page();
+      e.respondWith(res);
+      e.waitUntil(res.then(() => served).then(refresh).catch(() => {}));      // así una versión dañada nunca se queda pegada
     }
     return;
   }
@@ -85,6 +89,7 @@ self.addEventListener('fetch', e => {
 self.addEventListener('message', e => {
   if (!e.data || e.data.type !== 'check') return;
   e.waitUntil((async () => {
+    await served;
     try { await refresh(); } catch (err) { return; }
     const c = await caches.open(CACHE), cur = await c.match(PAGE), srv = await c.match(SERVED);
     if (cur && srv && await srv.text() !== await hash(await cur.text())) e.source.postMessage({ type: 'update' });

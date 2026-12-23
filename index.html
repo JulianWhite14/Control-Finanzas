@@ -249,6 +249,8 @@ function defaultState() {
     cards: [],       // {id,name,color,limit,cutDay,dueDay}
     transactions: [],// {id,type,amount,description,category,date,method,installments,fixedId,createdAt}
     cardPaid: {},    // 'YYYY-MM': { cardId: true }
+    carry: {},       // 'YYYY-MM': monto de ese mes que se pasó al mes siguiente
+    carrySkip: {},   // 'YYYY-MM': sobrante que se decidió dejar quieto
     quick: [],       // gastos rápidos: {id,description,amount (0 = preguntar),category,method,reserveNow}
     cardChecks: {},  // última vez que cada tarjeta cuadró con el banco: { cardId: {date, bank} }
     fixed: [],       // {id,description,amount,category,method,day}
@@ -269,6 +271,8 @@ function sanitize(o) {
   d.settings.currency = typeof s.currency === 'string' ? s.currency.slice(0, 5) : '$';
   d.settings.decimals = Number(s.decimals) === 2 ? 2 : 0;
   d.settings.defaultRate = Math.max(0, num(s.defaultRate));
+  // supuestos de "¿Me alcanza?" (solo si los cambiaste a mano)
+  for (const k of ['planIncome', 'planLiving']) if (s[k] !== undefined && s[k] !== null && Number.isFinite(Number(s[k]))) d.settings[k] = Math.max(0, Number(s[k]));
 
   if (Array.isArray(o.cards)) {
     d.cards = o.cards.filter(c => c && c.id).map(c => ({
@@ -407,6 +411,7 @@ function sanitize(o) {
       };
     });
   }
+  for (const key of ['carry', 'carrySkip']) if (o[key] && typeof o[key] === 'object') for (const k of Object.keys(o[key])) if (isValidYM(k) && num(o[key][k]) > 0) d[key][k] = num(o[key][k]);
   if (Array.isArray(o.quick)) {
     d.quick = o.quick.filter(q => q && String(q.description || '').trim()).map(q => {
       const method = cardIds.has(String(q.method)) ? String(q.method) : 'cash';
@@ -659,7 +664,8 @@ function monthCalc(ym, excludeId) {
   for (const l of state.loans) for (const p of l.payments) if (p.affects && inYm(p.date)) loanPay += p.amount;
   const loanIn = roundM(sum(state.loans.filter(l => l.received && inYm(l.date)), l => l.amount));
   boxIn = roundM(boxIn); boxOut = roundM(boxOut); loanPay = roundM(loanPay);
-  const disp = roundM(honor + initial + extra + boxOut + loanIn);
+  const carryIn = roundM(num(state.carry[prevYm])), carryOut = roundM(num(state.carry[ym]));   // sobrante pasado entre meses
+  const disp = roundM(honor + initial + extra + boxOut + loanIn + carryIn - carryOut);
   const cardPay = roundM(sum(state.cardPays.filter(p => p.affects && inYm(p.date)), p => sum(p.parts, x => x.own)));
   const spent = roundM(cash + reservedNow + committedUncovered + boxIn + loanPay + cardPay);
   const free = roundM(disp - spent);
@@ -669,7 +675,7 @@ function monthCalc(ym, excludeId) {
   if (ym === tym) daysLeft = dim(ym) - Number(t.slice(8)) + 1;
   else if (ym > tym) daysLeft = dim(ym);
   const daily = daysLeft > 0 && free > 0 ? free / daysLeft : 0;
-  return { ym, boxIn, boxOut, loanIn, loanPay, cardPay, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
+  return { ym, carryIn, carryOut, boxIn, boxOut, loanIn, loanPay, cardPay, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
 }
 
 function cardMonthInfo(card, ym) {
@@ -878,6 +884,8 @@ function viewResumen() {
       ${row('+', 'Ingresos extra', '', fmt(c.extra), 'text-emerald-400')}
       ${c.boxOut ? row('+', 'Sacado de cajitas', 'Pasado a tu saldo este mes', fmt(c.boxOut), 'text-emerald-400') : ''}
       ${c.loanIn ? row('+', 'Préstamos recibidos', 'De tus cajitas o de otras personas', fmt(c.loanIn), 'text-emerald-400') : ''}
+      ${c.carryIn ? row('+', `Sobró de ${monthLabel(ymAdd(c.ym, -1))}`, 'Lo pasaste a este mes', fmt(c.carryIn), 'text-emerald-400') : ''}
+      ${c.carryOut ? row('−', `Pasado a ${monthLabel(ymAdd(c.ym, 1))}`, 'Sobrante de este mes', fmt(c.carryOut), 'text-sky-400') : ''}
       ${row('=', '<b>Disponible del mes</b>', '', fmt(c.disp), 'text-zinc-50 font-semibold')}
       ${row('−', 'Gastos efectivo/débito', '', fmt(c.cash), 'text-rose-400')}
       ${row('−', 'Apartado tarjetas (compras de este mes)', 'Compras con tarjeta marcadas para apartar', fmt(c.reservedNow), 'text-violet-400')}
@@ -955,7 +963,8 @@ function viewResumen() {
   </div>` : '';
   const owedMe = roundM(sum(shareKids(), k => shareInfo(k).left));
   const owedCard = owedMe > 0 ? `<button data-act="boxSeg" data-v="loans" class="press flex w-full items-center justify-between gap-3 rounded-2xl border border-sky-500/25 bg-sky-500/[.07] p-3.5 text-left"><span class="flex items-center gap-2 text-sm text-sky-200"><i data-lucide="users"></i>Te deben de compras compartidas</span><span class="num text-lg font-semibold text-sky-300">${fmt(owedMe)}</span></button>` : '';
-  return hero + quickBar(false) + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + boxesCard + owedCard + breakdown + proj + cardsHtml + catSection;
+  const planBtn = `<button data-act="openPlan" class="press flex w-full items-center gap-3 rounded-2xl border border-violet-500/25 bg-violet-500/[.07] p-3.5 text-left"><span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-violet-500/15 text-violet-300"><i data-lucide="calculator"></i></span><span class="min-w-0 flex-1"><span class="block text-sm font-semibold text-violet-100">¿Me alcanza?</span><span class="block text-[11px] text-zinc-400">Mira cómo quedan tus meses antes de comprar</span></span><span class="text-zinc-500"><i data-lucide="chevron-right"></i></span></button>`;
+  return hero + leftoverCard() + quickBar(false) + planBtn + tiles + (state.cards.length || c.reservedPending ? reservedBox : '') + boxesCard + owedCard + breakdown + proj + cardsHtml + catSection;
 }
 function animateBars() { $$('.bar-fill[data-w]').forEach(el => { el.style.width = clamp(num(el.dataset.w), 0, 100) + '%'; }); }
 function fmtUnits(w) {
@@ -1004,7 +1013,7 @@ function viewMovs() {
   </div>`;
 
   const copied = state.fixed.filter(f => all.some(t => t.fixedId === f.id)).length;
-  const fixedBox = section(`
+  const fixedBox = !state.fixed.length ? '' : section(`
     <div class="flex items-center justify-between gap-3">
       <div class="flex min-w-0 items-center gap-3">
         <div class="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-amber-500/10 text-lg text-amber-400 ring-1 ring-amber-500/20"><i data-lucide="pin"></i></div>
@@ -1032,14 +1041,44 @@ function viewMovs() {
       const dayTotal = sum(groups[date], t => t.type === 'income' ? t.amount : -totalShared(t));
       return `<div>
         <div class="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500"><span>${fmtDate(date)}</span><span class="num">${fmt(dayTotal)}</span></div>
-        <div class="overflow-hidden rounded-2xl border border-zinc-800/80 bg-zinc-900/60 divide-y divide-zinc-800/70">${groups[date].map(txRow).join('')}</div>
+        <div class="overflow-hidden rounded-2xl border border-zinc-800/80 bg-zinc-900/60 divide-y divide-zinc-800/70">${groups[date].map(t => txRow(t)).join('')}</div>
       </div>`;
     }).join('');
     listHtml = `<div class="space-y-4">${listHtml}</div>`;
   }
-  return quickBar(true) + filters + totals + fixedBox + listHtml;
+  return quickBar(true) + searchBox() + `<div id="mv-found" class="${ui.q ? '' : 'hidden'}">${ui.q ? searchResults() : ''}</div><div id="mv-main" class="space-y-4 ${ui.q ? 'hidden' : ''}">` + filters + totals + fixedBox + listHtml + '</div>';
 }
-function txRow(t) {
+/* Buscador: revisa todos los meses, por nombre, categoría, tarjeta, persona o monto */
+function searchBox() {
+  return `<div class="flex items-center gap-2 rounded-2xl border border-zinc-800 bg-zinc-900/60 px-3.5 focus-within:border-emerald-500/60"><span class="text-zinc-500"><i data-lucide="search"></i></span>
+    <input id="mv-q" type="text" enterkeyhint="search" autocomplete="off" class="w-full min-w-0 bg-transparent py-2.5 outline-none placeholder:text-zinc-600" placeholder="Buscar por nombre o monto" aria-label="Buscar movimientos" value="${esc(ui.q || '')}">
+    <button id="mv-qx" data-act="clearSearch" class="press ${ui.q ? 'grid' : 'hidden'} h-7 w-7 shrink-0 place-items-center rounded-full bg-zinc-800 text-zinc-300" aria-label="Limpiar búsqueda"><i data-lucide="x"></i></button></div>`;
+}
+function searchTx(q) {
+  const words = fold(q).split(/\s+/).filter(Boolean), digits = /^[\s$.,\d]+$/.test(q) ? q.replace(/\D/g, '') : '';
+  return state.transactions.filter(t => {
+    if (t.shareOf) return false;
+    if (digits) return [t.amount, totalShared(t)].some(a => String(Math.round(a)).startsWith(digits));
+    const kid = t.type === 'expense' ? shareChild(t.id) : null, card = t.method !== 'cash' ? cardById(t.method) : null;
+    const hay = fold([t.description, t.category, card ? card.name : t.type === 'expense' ? 'efectivo debito' : 'ingreso', kid ? kid.who + ' compartida' : ''].join(' '));
+    return words.every(w => hay.includes(w));
+  }).sort((a, b) => b.date.localeCompare(a.date) || num(b.createdAt) - num(a.createdAt));
+}
+function searchResults() {
+  const res = searchTx(ui.q), show = res.slice(0, 80);
+  if (!res.length) return `<div class="rounded-2xl border border-dashed border-zinc-800 p-6 text-center text-sm text-zinc-400">No encontré nada con “${esc(ui.q.trim())}”.</div>`;
+  const out = sum(res.filter(t => t.type === 'expense'), totalShared), inc = sum(res.filter(t => t.type === 'income'), t => t.amount);
+  const g = {}; show.forEach(t => { (g[t.date.slice(0, 7)] = g[t.date.slice(0, 7)] || []).push(t); });
+  return `<div class="space-y-4"><div class="flex flex-wrap items-center justify-between gap-x-3 px-1 text-xs text-zinc-400"><span>${res.length} resultado${res.length === 1 ? '' : 's'} en todos los meses</span><span class="num">${out ? `Gastos ${fmt(out)}` : ''}${out && inc ? ' · ' : ''}${inc ? `Ingresos ${fmt(inc)}` : ''}</span></div>
+    ${Object.keys(g).map(ym => `<div><div class="mb-1.5 px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">${monthLabel(ym)}</div><div class="divide-y divide-zinc-800/70 overflow-hidden rounded-2xl border border-zinc-800/80 bg-zinc-900/60">${g[ym].map(t => txRow(t, true)).join('')}</div></div>`).join('')}
+    ${res.length > show.length ? `<p class="text-center text-[11px] text-zinc-500">Se muestran los ${show.length} más recientes. Escribe algo más para afinar.</p>` : ''}</div>`;
+}
+function paintSearch() {
+  const f = $('#mv-found'), m = $('#mv-main'), x = $('#mv-qx'), on = !!(ui.q || '').trim(); if (!f) return;
+  f.innerHTML = on ? searchResults() : ''; f.classList.toggle('hidden', !on); m.classList.toggle('hidden', on);
+  x.classList.toggle('hidden', !on); x.classList.toggle('grid', on); icons();
+}
+function txRow(t, withDate) {
   const ci = catInfo(t.category, t.type);
   const isInc = t.type === 'income';
   const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -1054,6 +1093,7 @@ function txRow(t) {
   if (t.fixedId) meta += ' · <span class="text-amber-400/80">fijo</span>';
   const kid = isInc ? null : shareChild(t.id);
   if (kid) { const si = shareInfo(kid); meta = `<span class="text-sky-300">Tu parte ${fmt(t.amount)} · ${si.done ? 'ya te pagaron' : 'te deben ' + fmt(si.left)}</span> · ` + meta; }
+  if (withDate === true) meta = `<span class="text-zinc-400">${fmtDate(t.date)}</span> · ` + meta;
   if (t.paybackOf) meta = '<span class="text-sky-300">Compra compartida</span> · ' + meta;
   return `<button data-act="editTx" data-id="${t.id}" class="press flex w-full items-center gap-3 px-3.5 py-3 text-left hover:bg-zinc-800/40">
     <div class="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-lg" style="background:${ci.color}1f;color:${ci.color}"><i data-lucide="${ci.icon}"></i></div>
@@ -1819,6 +1859,163 @@ function saveCustomDay(el) {
   const mo = mset(ui.ym); mo.workDays = mo.workDays || {};
   mo.workDays[d] = note ? { amount, note } : { amount };
   save(); closeSheet(); render(); toast(`Día ${d}: ${fmt(amount)}`);
+}
+
+/* ---------------- Pasar lo que sobró de un mes ---------------- */
+let lo = null;
+function leftoverCard() {
+  const cur = todayYM(), ym = ui.ym === cur ? ymAdd(cur, -1) : ui.ym;
+  if (ym >= cur) return '';
+  const free = monthCalc(ym).free, moved = num(state.carry[ym]), name = monthLabel(ym), next = monthLabel(ymAdd(ym, 1));
+  if (free > 0 && free > num(state.carrySkip[ym])) return `<div class="rounded-2xl border border-emerald-500/25 bg-emerald-500/[.07] p-4">
+      <div class="flex items-center gap-3"><span class="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-emerald-500/15 text-lg text-emerald-300"><i data-lucide="sparkles"></i></span><div class="min-w-0 flex-1"><div class="text-sm font-semibold text-emerald-100">Te sobraron <span class="num">${fmt(free)}</span>${moved ? ' más' : ''} de ${name}</div><div class="text-[11px] text-zinc-400">No pasan solos: elige qué hacer con ellos</div></div></div>
+      <div class="mt-3 grid grid-cols-3 gap-2"><button data-act="openLeft" data-ym="${ym}" class="press col-span-2 rounded-xl bg-emerald-500 py-2 text-sm font-semibold text-zinc-950">Pasar lo que sobró</button><button data-act="skipLeft" data-ym="${ym}" class="press rounded-xl bg-zinc-800 py-2 text-sm text-zinc-300">Dejar así</button></div></div>`;
+  return moved && ui.ym === ym ? `<div class="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-300"><span>Pasaste ${fmt(moved)} a ${next}</span><button data-act="undoLeft" data-ym="${ym}" class="press font-semibold text-emerald-300 underline">Deshacer</button></div>` : '';
+}
+function openLeft(ym) {
+  const free = monthCalc(ym).free; if (!(free > 0)) return;
+  const next = ymAdd(ym, 1), nInit = monthCalc(next).initial;
+  lo = { ym };
+  const opts = [['next', `Al saldo de ${monthLabel(next)}`]].concat(activeBoxes().map(b => ['box:' + b.id, `${b.emoji} Cajita ${b.name}`]), state.cards.map(c => ['card:' + c.id, `💳 Cajita ${c.name}`]));
+  openSheet(`
+    <div class="mb-4 flex items-center justify-between rounded-2xl bg-zinc-950/60 p-3 ring-1 ring-zinc-800"><span class="text-xs text-zinc-400">Sobró en ${monthLabel(ym)}</span><b class="num text-emerald-300">${fmt(free)}</b></div>
+    <label class="${labelCls}" for="lo-amount">¿Cuánto quieres pasar?</label>
+    <div id="lo-wrap" class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="lo-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" value="${amountToInput(free)}"></div>
+    <label class="${labelCls} mt-4" for="lo-to">¿A dónde?</label>
+    <div class="relative"><select id="lo-to" class="${inputCls} pr-8">${opts.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div>
+    <p id="lo-help" class="mt-1.5 text-[11px] leading-snug text-zinc-500"></p>
+    ${nInit > 0 ? `<p id="lo-warn" class="mt-3 rounded-xl bg-amber-500/10 p-3 text-[11px] leading-snug text-amber-200 ring-1 ring-amber-500/20">${monthLabel(next)} ya tiene un saldo inicial de ${fmt(nInit)} escrito a mano. Si esa plata ya incluye este sobrante, no lo pases: se contaría dos veces.</p>` : ''}
+    <button data-act="saveLeft" class="press mt-5 w-full rounded-2xl bg-emerald-500 py-3.5 text-base font-semibold text-zinc-950">Pasar</button>`,
+    { title: 'Pasar lo que sobró', onMount: () => { const sel = $('#lo-to'); const upd = () => {
+      const [k, id] = sel.value.split(':');
+      $('#lo-help').textContent = k === 'next' ? `Se resta de ${monthLabel(ym)} y se suma al disponible de ${monthLabel(next)}.` : k === 'card' ? `Queda guardado por ti para el pago de ${monthLabel(nextPayYM(cardById(id)))}. No suma a tu saldo libre.` : 'Queda guardado en la cajita. No suma a tu saldo libre.';
+      const w = $('#lo-warn'); if (w) w.classList.toggle('hidden', k !== 'next'); };
+      sel.addEventListener('change', upd); upd(); } });
+}
+function saveLeft() {
+  const { ym } = lo, free = monthCalc(ym).free, amount = roundM(parseAmount($('#lo-amount').value)), [k, id] = $('#lo-to').value.split(':');
+  if (!(amount > 0)) { shake($('#lo-wrap')); toast('Ingresa un monto mayor a 0', 'error'); return; }
+  if (amount > free) { shake($('#lo-wrap')); toast(`Solo sobraron ${fmt(free)}`, 'error'); return; }
+  const date = `${ym}-${pad(dim(ym))}`, note = `Sobró de ${monthLabel(ym)}`;   // sale del saldo del mes que cerró
+  if (k === 'next') state.carry[ym] = roundM(num(state.carry[ym]) + amount);
+  else if (k === 'box') boxById(id).moves.push({ id: uid(), type: 'in', amount, date, note, affects: true });
+  else { const forYm = nextPayYM(cardById(id)); addCardSaved(id, forYm, amount); state.cardBoxMoves.push({ id: uid(), cardId: id, type: 'in', amount, date, note, affects: true, forYm, parts: [] }); }
+  delete state.carrySkip[ym];
+  save(); closeSheet(); render(); toast(k === 'next' ? `${fmt(amount)} pasaron a ${monthLabel(ymAdd(ym, 1))}` : `${fmt(amount)} guardados en la cajita`);
+}
+
+/* ---------------- ¿Me alcanza? ---------------- */
+let pl = null;
+/** Promedio de los últimos 3 meses con datos. */
+function planAvg(f) { const v = [0, -1, -2].map(k => f(ymAdd(todayYM(), k))).filter(x => x > 0); return v.length ? roundM(sum(v) / v.length) : 0; }
+const planIncome = () => state.settings.planIncome ?? planAvg(ym => workCalc(ym).net);
+const planLiving = () => state.settings.planLiving ?? planAvg(ym => sum(txOfMonth(ym).filter(t => t.type === 'expense' && t.method === 'cash' && !t.shareOf), t => t.amount));
+/** Lo que quedaría libre en un mes sin la compra, contando lo que esperas cobrar y gastar. */
+function planBase(ym) {
+  const c = monthCalc(ym), cur = todayYM();
+  // el mes actual y el siguiente usan los días que ya marcaste; los demás, el cobro esperado
+  const inc = c.honorExpected > 0 ? c.honorExpected : ym > cur ? planIncome() : 0;
+  const living = ym === cur ? planLiving() * c.daysLeft / dim(ym) : planLiving();
+  const fixed = sum(state.fixed.filter(f => !state.transactions.some(t => t.fixedId === f.id && t.date.slice(0, 7) === ym)), f => f.amount);
+  return roundM(c.free - c.honor + inc - living - fixed);
+}
+function planTx(amount, n) {
+  const t = { amount, date: todayStr(), method: pl.method, installments: n };
+  if (pl.withInterest && n > 1 && pl.method !== 'cash') { t.rate = parseRate(pl.rateStr); t.rateType = pl.rateType; }
+  return t;
+}
+function planCosts(amount, n) {
+  if (!(amount > 0)) return [];
+  const card = cardById(pl.method);
+  return card ? schedule(planTx(amount, n), card).map(e => ({ ym: e.ym, cost: e.amount })) : [{ ym: todayYM(), cost: roundM(amount) }];
+}
+const planFits = (amount, n, base) => planCosts(amount, n).every(x => base(x.ym) - x.cost >= 0);
+function openPlan() {
+  const first = state.cards[0];
+  pl = { amountStr: '', method: first ? first.id : 'cash', n: 1, withInterest: false, rateStr: '', rateType: 'mv', more: false };
+  openSheet('<div id="planf"></div>', { title: '¿Me alcanza?', onMount: () => {
+    const r = $('#planf'); renderPlan();
+    r.addEventListener('input', () => { syncPlan(); paintPlan(); });
+    r.addEventListener('change', e => { syncPlan(); if (e.target.id === 'pl-n') renderPlan(); else paintPlan(); });
+    $('#pl-amount').focus({ preventScroll: true });
+  } });
+}
+function syncPlan() {
+  const v = id => { const e = $('#' + id); return e ? e.value : null; };
+  if (v('pl-amount') !== null) pl.amountStr = v('pl-amount');
+  if (v('pl-n') !== null) pl.n = parseInt(v('pl-n')) || 1;
+  if (v('pl-rate') !== null) pl.rateStr = v('pl-rate');
+  let ch = false;
+  for (const [id, k, cur] of [['pl-inc', 'planIncome', planIncome()], ['pl-liv', 'planLiving', planLiving()]]) {
+    const x = v(id); if (x === null) continue;
+    const a = x.trim() === '' ? 0 : roundM(parseAmount(x)); if (Number.isFinite(a) && a !== roundM(cur)) { state.settings[k] = a; ch = true; }
+  }
+  if (ch) save();
+}
+function renderPlan() {
+  const r = $('#planf'); if (!r) return;
+  const isCard = !!cardById(pl.method);
+  const mb = (id, label, color) => `<button data-act="planMethod" data-v="${id}" class="press inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium ${pl.method === id ? 'border-transparent bg-zinc-100 text-zinc-900' : 'border-zinc-700 text-zinc-300'}">${color ? `<span class="h-2.5 w-2.5 rounded-full" style="background:${color}"></span>` : '<i data-lucide="banknote"></i>'}${esc(label)}</button>`;
+  const money = (id, val) => `<div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-violet-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="${id}" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" autocomplete="off" class="num w-full bg-transparent px-2 py-2.5 outline-none" placeholder="0" value="${esc(val)}"></div>`;
+  r.innerHTML = `
+    <label class="${labelCls}" for="pl-amount">¿Cuánto cuesta?</label>${money('pl-amount', pl.amountStr)}
+    <div class="no-scrollbar -mx-5 mt-3 flex gap-2 overflow-x-auto px-5">${state.cards.map(c => mb(c.id, c.name, c.color)).join('')}${mb('cash', 'Efectivo/Débito')}</div>
+    ${isCard ? `<div class="mt-3 grid grid-cols-2 gap-3">
+      <div><label class="${labelCls}" for="pl-n">Cuotas</label><div class="relative"><select id="pl-n" class="${inputCls} pr-8">${Array.from({ length: 36 }, (_, i) => `<option value="${i + 1}" ${pl.n === i + 1 ? 'selected' : ''}>${i + 1} ${i ? 'cuotas' : 'cuota'}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div></div>
+      <div class="${pl.n > 1 ? '' : 'opacity-40'}"><span class="${labelCls}">Intereses</span><div class="flex gap-1 rounded-xl bg-zinc-800/60 p-1"><button data-act="planInt" data-v="0" ${pl.n > 1 ? '' : 'disabled'} class="press flex-1 rounded-lg py-2 text-xs font-semibold ${!pl.withInterest ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">Sin</button><button data-act="planInt" data-v="1" ${pl.n > 1 ? '' : 'disabled'} class="press flex-1 rounded-lg py-2 text-xs font-semibold ${pl.withInterest ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">Con</button></div></div>
+    </div>
+    ${pl.n > 1 && pl.withInterest ? `<div class="mt-3 flex items-end gap-2"><div class="flex-1"><label class="${labelCls}" for="pl-rate">Tasa de interés</label><div class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-violet-500"><input id="pl-rate" inputmode="decimal" autocomplete="off" class="num w-full bg-transparent py-2.5 outline-none" placeholder="${pl.rateType === 'ea' ? '26,5' : '1,98'}" value="${esc(pl.rateStr)}"><span class="text-zinc-500">%</span></div></div>
+      <div class="flex gap-1 rounded-xl bg-zinc-800/60 p-1"><button data-act="planRate" data-v="mv" class="press rounded-lg px-2.5 py-2 text-xs font-semibold ${pl.rateType === 'mv' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">Mensual</button><button data-act="planRate" data-v="ea" class="press rounded-lg px-2.5 py-2 text-xs font-semibold ${pl.rateType === 'ea' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">E.A.</button></div></div>` : ''}` : ''}
+    <div id="pl-res" class="mt-4"></div>
+    <button data-act="planMore" class="press mt-4 flex w-full items-center justify-between rounded-xl bg-zinc-800/50 px-3 py-2.5 text-xs text-zinc-300"><span>Ajustar lo que espero cobrar y gastar</span><span style="transform:rotate(${pl.more ? 180 : 0}deg)"><i data-lucide="chevron-down"></i></span></button>
+    ${pl.more ? `<div class="mt-2 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-3.5"><label class="${labelCls}" for="pl-inc">Lo que espero cobrar al mes</label>${money('pl-inc', amountToInput(planIncome()))}
+      <p class="mt-1 text-[11px] leading-snug text-zinc-500">Se usa en los meses que todavía no tienen días trabajados. Al inicio es el promedio de tus últimos meses.</p>
+      <label class="${labelCls} mt-3" for="pl-liv">Lo que gasto en efectivo al mes</label>${money('pl-liv', amountToInput(planLiving()))}
+      <p class="mt-1 text-[11px] leading-snug text-zinc-500">Transporte, comida y demás que sale de tu bolsillo. Si pones 0, no se descuenta nada.</p>
+      ${state.settings.planIncome !== undefined || state.settings.planLiving !== undefined ? '<button data-act="planReset" class="press mt-3 text-xs text-violet-300 underline">Volver a calcularlos solos</button>' : ''}</div>` : ''}
+    <button data-act="planBuy" class="press mt-3 w-full rounded-2xl bg-zinc-800 py-3 text-sm font-medium text-zinc-200">Ya la compré: registrarla</button>`;
+  icons(); paintPlan();
+}
+function paintPlan() {
+  const el = $('#pl-res'); if (!el) return;
+  const cache = {}, base = ym => (ym in cache ? cache[ym] : (cache[ym] = planBase(ym)));
+  const amount = roundM(parseAmount(pl.amountStr)) || 0, card = cardById(pl.method), n = card ? pl.n : 1;
+  const needRate = card && n > 1 && pl.withInterest && !(parseRate(pl.rateStr) > 0);
+  const costs = planCosts(amount, n), byYm = {}; costs.forEach(x => { byYm[x.ym] = x.cost; });
+  const cur = todayYM(), last = costs.length ? costs[costs.length - 1].ym : cur;
+  const months = []; for (let m = cur; months.length < 40 && (months.length < 4 || m <= last); m = ymAdd(m, 1)) months.push(m);
+  const rows = months.map(ym => ({ ym, before: base(ym), after: roundM(base(ym) - (byYm[ym] || 0)), cost: byYm[ym] || 0 }));
+  const hit = rows.filter(r => r.cost > 0), worst = hit.slice().sort((a, b) => a.after - b.after)[0], bad = hit.filter(r => r.after < 0);
+  let head = '';
+  if (!amount) head = '<div class="rounded-2xl bg-zinc-950/70 p-3.5 text-sm text-zinc-400 ring-1 ring-zinc-800">Pon el precio y te digo cómo quedan tus meses. Abajo ves cómo van <b class="text-zinc-200">sin comprar nada</b>.</div>';
+  else {
+    const avail = card ? roundM(Math.max(0, card.limit - cardMonthInfo(card, cur).used)) : 0, noRoom = card && card.limit > 0 && amount > avail;
+    const already = bad.filter(r => r.before < 0), tight = !bad.length && worst.after < Math.max(1, planIncome()) * 0.1;
+    let tone, title, txt;
+    if (noRoom) { tone = 'rose'; title = 'No te cabe en el cupo'; txt = `En ${esc(card.name)} tienes disponible ${fmt(avail)}.`; }
+    else if (already.length) { tone = 'rose'; title = 'No te alcanza'; txt = `Sin esta compra, ${monthLabel(already[0].ym)} ya quedaría corto por ${fmt(-already[0].before)}. Con ella, por ${fmt(-already[0].after)}.`; }
+    else if (bad.length) { tone = 'rose'; title = 'No te alcanza así'; txt = `En ${monthLabel(worst.ym)} te faltarían ${fmt(-worst.after)}${bad.length > 1 ? `, y quedas corto en ${bad.length} meses` : ''}.`; }
+    else if (tight) { tone = 'amber'; title = 'Te alcanza, pero justo'; txt = `En ${monthLabel(worst.ym)} te quedarían solo ${fmt(worst.after)}.`; }
+    else { tone = 'emerald'; title = 'Sí te alcanza'; txt = `El mes más apretado sería ${monthLabel(worst.ym)}, con ${fmt(worst.after)} libres.`; }
+    // salida: el menor número de cuotas que sí cabe y el precio máximo
+    let tip = '';
+    if (!needRate && !noRoom && bad.length && !already.length) {
+      let k = 0; if (card) for (let i = n + 1; i <= 36; i++) if (planFits(amount, i, base)) { k = i; break; }
+      if (k) tip = `A <b>${k} cuotas</b> sí te cabría en cada mes (${fmt(planCosts(amount, k)[0].cost)} al mes${pl.withInterest && parseRate(pl.rateStr) > 0 ? ', con intereses' : '; ojo si te cobran intereses'}).`;
+      let lo = 0, hi = amount; for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (planFits(roundM(mid), n, base)) lo = mid; else hi = mid; }
+      const max = Math.floor(lo / 1000) * 1000; if (max > 0) tip += `${tip ? '<br>' : ''}${card ? `A ${n} cuota${n > 1 ? 's' : ''}` : 'De contado'} te alcanza hasta <b>${fmt(max)}</b>.`;
+    }
+    const tot = roundM(sum(costs, x => x.cost)), extra = roundM(tot - amount), C = { rose: ['bg-rose-500/10 ring-rose-500/25', 'text-rose-300'], amber: ['bg-amber-500/10 ring-amber-500/25', 'text-amber-300'], emerald: ['bg-emerald-500/10 ring-emerald-500/25', 'text-emerald-300'] }[tone];
+    head = `<div class="rounded-2xl p-4 ring-1 ${C[0]}"><div class="text-lg font-bold ${C[1]}">${title}</div><div class="mt-0.5 text-sm text-zinc-300">${txt}</div>
+      ${tip ? `<div class="mt-2 text-xs leading-relaxed text-zinc-300">${tip}</div>` : ''}
+      ${extra > 0 ? `<div class="mt-2 text-xs text-rose-300">Pagarías ${fmt(extra)} solo en intereses (${fmt(tot)} en total).</div>` : ''}
+      ${needRate ? '<div class="mt-2 text-xs text-amber-300">Escribe la tasa para contar los intereses.</div>' : ''}</div>`;
+  }
+  const show = rows.slice(0, 6), rest = rows.slice(6).filter(r => r.cost > 0);
+  el.innerHTML = head + `<div class="mt-3 divide-y divide-zinc-800/70 rounded-2xl border border-zinc-800 bg-zinc-950/60 px-3.5">${show.map(r => `<div class="flex items-center justify-between gap-3 py-2.5"><div><div class="text-sm text-zinc-200">${monthLabel(r.ym)}</div><div class="text-[11px] text-zinc-500">${r.cost ? `Compra: −${fmt(r.cost)}` : r.ym === cur ? 'Lo que falta del mes' : 'Sin cambios'}</div></div>
+      <div class="text-right"><div class="num text-sm font-semibold ${r.after < 0 ? 'text-rose-300' : 'text-emerald-300'}">${fmt(r.after)}</div>${r.cost ? `<div class="num text-[11px] text-zinc-500">antes ${fmt(r.before)}</div>` : ''}</div></div>`).join('')}
+      ${rest.length ? `<div class="py-2.5 text-[11px] text-zinc-500">Y ${rest.length} mes${rest.length === 1 ? '' : 'es'} más, hasta ${monthLabel(last)}.</div>` : ''}</div>
+    <p class="mt-2 text-[11px] leading-snug text-zinc-500">Cuenta un cobro de ${fmt(planIncome())} en los meses sin días marcados y ${fmt(planLiving())} al mes de gastos en efectivo. No incluye compras nuevas con tarjeta.</p>`;
 }
 
 /* ---------------- Compras repetidas ---------------- */
@@ -2645,6 +2842,10 @@ function openSettings() {
         </div>
       </div>
       <div>
+        <div class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">Extras</div>
+        <div class="space-y-2">${btn('openFixed', 'pin', 'Gastos fijos', state.fixed.length ? `${state.fixed.length} creados · aparecen en Movimientos` : 'Arriendo, internet… Aparecen en Movimientos cuando crees uno', 'bg-amber-500/15 text-amber-400')}</div>
+      </div>
+      <div>
         <div class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">Pruebas</div>
         <div class="space-y-2">
           ${btn('loadSample', 'sparkles', 'Cargar datos de ejemplo', 'Reemplaza todo con datos de prueba', 'bg-amber-500/15 text-amber-400')}
@@ -2673,6 +2874,7 @@ function monthRange() {
   Object.keys(state.months).forEach(k => { set.add(k); const wd = state.months[k].workDays; if (wd && Object.keys(wd).length) set.add(ymAdd(k, 1)); });
   Object.keys(state.cardPaid).forEach(k => set.add(k));
   Object.keys(state.cardSaved).forEach(k => set.add(k));
+  Object.keys(state.carry).forEach(k => { set.add(k); set.add(ymAdd(k, 1)); });
   state.cardPays.forEach(p => set.add(p.date.slice(0, 7)));
   const arr = [...set].filter(isValidYM).sort();
   const out = [];
@@ -2709,7 +2911,7 @@ function exportExcel() {
         'Bruto tarifa base': c.work.baseGross, 'Días valor distinto': c.work.customCount, 'Bruto días valor distinto': c.work.customGross,
         'Bruto trabajado': c.work.gross, 'Descuento': c.work.dedAmt, 'Neto trabajado (cobra mes sig.)': c.work.net,
         'Honorarios esperados (mes ant.)': c.honorExpected, 'Honorarios pagados (Sí/No)': c.prevPaid ? 'Sí' : 'No',
-        'Honorarios cobrados (mes ant.)': c.honor, 'Honorarios por cobrar': c.honorPending, 'Saldo inicial manual': c.initial, 'Ingresos extra': c.extra,
+        'Honorarios cobrados (mes ant.)': c.honor, 'Honorarios por cobrar': c.honorPending, 'Saldo inicial manual': c.initial, 'Ingresos extra': c.extra, 'Vino del mes anterior': c.carryIn, 'Pasado al mes siguiente': c.carryOut,
         'Disponible del mes': c.disp, 'Gastos efectivo/débito': c.cash, 'Apartado tarjetas': c.reservedNow,
         'Cuotas tarjeta sin apartar': c.committedUnreserved, 'Cuotas ya respaldadas (no restan)': c.committedReserved,
         'Apartado previo aplicado': c.manualApplied, 'Cuotas sin cubrir (restan)': c.committedUncovered,
@@ -2718,7 +2920,7 @@ function exportExcel() {
         'Apartado guardado pendiente': c.reservedPending,
       };
     });
-    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Sacado de cajitas','Préstamos recibidos','Guardado en cajitas','Pagos de préstamos','Abonos a tarjetas','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
+    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Vino del mes anterior','Pasado al mes siguiente','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Sacado de cajitas','Préstamos recibidos','Guardado en cajitas','Pagos de préstamos','Abonos a tarjetas','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
 
     const movs = state.transactions.slice().sort((a, b) => a.date.localeCompare(b.date)).map(t => {
       const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -3779,7 +3981,7 @@ function renderCloudBox() {
    ACCIONES / EVENTOS
    ========================================================= */
 const actions = {
-  tab(el) { const t = el.dataset.tab; if (t && t !== ui.tab) { ui.tab = t; render(true); window.scrollTo({ top: 0 }); } else if (t) { window.scrollTo({ top: 0, behavior: 'smooth' }); } },
+  tab(el) { const t = el.dataset.tab; if (t && t !== ui.tab) { ui.q = ''; ui.tab = t; render(true); window.scrollTo({ top: 0 }); } else if (t) { window.scrollTo({ top: 0, behavior: 'smooth' }); } },
   prevMonth() { ui.ym = ymAdd(ui.ym, -1); render(true); },
   nextMonth() { ui.ym = ymAdd(ui.ym, 1); render(true); },
   goToday() { if (ui.ym !== todayYM()) { ui.ym = todayYM(); render(true); } },
@@ -3869,6 +4071,21 @@ const actions = {
   txType(el) { syncTxf(); txf.type = el.dataset.v; txf.category = txf.type === 'income' ? INCOME_CATS[0].id : 'Alimentación'; renderTxForm(); },
   txCat(el) { syncTxf(); txf.category = el.dataset.v; renderTxForm(); },
   txMethod(el) { syncTxf(); txf.method = el.dataset.v; renderTxForm(); },
+  openLeft(el) { openLeft(el.dataset.ym); },
+  saveLeft() { saveLeft(); },
+  skipLeft(el) { const ym = el.dataset.ym; state.carrySkip[ym] = monthCalc(ym).free; save(); render(); toast(`Lo de ${monthLabel(ym)} se queda como está`); },
+  undoLeft(el) { delete state.carry[el.dataset.ym]; save(); render(); toast('Sobrante devuelto a su mes'); },
+  clearSearch() { ui.q = ''; const i = $('#mv-q'); if (i) { i.value = ''; i.focus({ preventScroll: true }); } paintSearch(); },
+  openPlan() { openPlan(); },
+  planMethod(el) { syncPlan(); pl.method = el.dataset.v; renderPlan(); },
+  planInt(el) { syncPlan(); pl.withInterest = el.dataset.v === '1'; renderPlan(); },
+  planRate(el) { syncPlan(); pl.rateType = el.dataset.v; renderPlan(); },
+  planMore() { syncPlan(); pl.more = !pl.more; renderPlan(); },
+  planReset() { delete state.settings.planIncome; delete state.settings.planLiving; save(); renderPlan(); },
+  planBuy() {
+    syncPlan(); const card = cardById(pl.method), wi = !!card && pl.n > 1 && pl.withInterest;
+    openTxSheet(null, { amountStr: pl.amountStr, method: card ? card.id : 'cash', installments: card ? pl.n : 1, withInterest: wi, rateStr: wi ? pl.rateStr : '', rateType: pl.rateType, date: todayStr(), reserveNow: !card });
+  },
   quickAdd(el) { quickAdd(el.dataset.id); },
   quickUndo() { const id = ui.lastQuick && ui.lastQuick.id; state.transactions = state.transactions.filter(t => t.id !== id); ui.lastQuick = null; save(); render(); toast('Gasto deshecho'); },
   quickSug(el) { const x = quickSuggest().find(q => q.key === el.dataset.k); if (!x) return; const { key, n, ...q } = x; state.quick.push({ id: uid(), ...q, reserveNow: q.method !== 'cash' && q.reserveNow }); save(); render(); toast('Botón creado'); },
@@ -4089,6 +4306,7 @@ document.addEventListener('click', e => {
   const fn = actions[el.dataset.act];
   if (fn) { e.preventDefault(); fn(el, e); }
 });
+document.addEventListener('input', e => { if (e.target.id === 'mv-q') { ui.q = e.target.value.trim() ? e.target.value : ''; paintSearch(); } });
 document.addEventListener('input', e => { if (e.target.matches && e.target.matches('input[data-money]')) liveMoney(e.target); });
 document.addEventListener('change', e => {
   const id = e.target.id;

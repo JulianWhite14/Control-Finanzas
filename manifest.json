@@ -1,0 +1,20 @@
+{
+  "name": "Mes Vencido · Finanzas",
+  "short_name": "Mes Vencido",
+  "description": "Control de honorarios, gastos, tarjetas y cajitas",
+  "lang": "es",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    { "src": "icono-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icono-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icono-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Nuevo gasto", "short_name": "Nuevo gasto", "url": "./?nuevo=1", "icons": [{ "src": "icono-192.png", "sizes": "192x192" }] }
+  ]
+}

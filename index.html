@@ -163,6 +163,7 @@ const SPECIAL_CATS = [
   { id: 'Guardado en cajitas', icon: 'piggy-bank', color: '#10b981' },
   { id: 'Pagos de préstamos',  icon: 'hand-coins', color: '#f59e0b' },
   { id: 'Intereses de tarjeta', icon: 'percent', color: '#ef4444' },
+  { id: 'Abonos a tarjetas', icon: 'credit-card', color: '#8b5cf6' },
 ];
 
 /* =========================================================
@@ -252,6 +253,7 @@ function defaultState() {
     cardSaved: {},   // 'YYYY-MM': { cardId: monto }  (dinero ya guardado aparte para ese pago)
     boxes: [],       // cajitas propias: {id,name,emoji,color,goal,archived,moves:[{id,type:'in'|'out',amount,date,note,affects,loanId?,payId?}]}
     cardBoxMoves: [],// movimientos de las cajitas de tarjeta: {id,cardId,type,amount,date,note,affects,forYm,parts:[{ym,amount}],loanId?}
+    cardPays: [],    // abonos a tarjetas: {id,cardId,amount,date,note,affects,parts:[{ym,res,saved,own}]}  (res: compras apartadas, saved: guardado por ti, own: saldo o plata aparte)
     loans: [],       // préstamos: {id,source:'box'|'cardBox'|'person',boxId,cardId,lender,amount,date,due,note,received,payments:[{id,amount,date,affects,forYm?}]}
   };
 }
@@ -365,6 +367,12 @@ function sanitize(o) {
     d.cardBoxMoves = o.cardBoxMoves.filter(m => okMove(m) && cardIds.has(String(m.cardId))).map(m => ({
       ...cleanMove(m), cardId: String(m.cardId), forYm: isValidYM(m.forYm) ? m.forYm : '',
       parts: (Array.isArray(m.parts) ? m.parts : []).filter(x => x && isValidYM(x.ym) && num(x.amount) > 0).map(x => ({ ym: x.ym, amount: num(x.amount) })),
+    }));
+  }
+  if (Array.isArray(o.cardPays)) {
+    d.cardPays = o.cardPays.filter(m => okMove(m) && cardIds.has(String(m.cardId))).map(m => ({
+      id: String(m.id || uid()), cardId: String(m.cardId), amount: num(m.amount), date: m.date, note: String(m.note || '').slice(0, 60), affects: m.affects !== false,
+      parts: (Array.isArray(m.parts) ? m.parts : []).filter(x => x && isValidYM(x.ym)).map(x => ({ ym: x.ym, res: Math.max(0, num(x.res)), saved: Math.max(0, num(x.saved)), own: Math.max(0, num(x.own)) })),
     }));
   }
   const boxIds = new Set(d.boxes.map(b => b.id));
@@ -542,6 +550,19 @@ function allEntries() {
   return (_entries = out);
 }
 
+/** Lo abonado a una tarjeta para el pago de un mes. extra = lo que no salió de compras ya apartadas. */
+function payParts(cardId, ym) {
+  let res = 0, extra = 0;
+  for (const p of state.cardPays) if (p.cardId === cardId) for (const x of p.parts) if (x.ym === ym) { res += x.res; extra += x.saved + x.own; }
+  return { res: roundM(res), extra: roundM(extra), total: roundM(res + extra) };
+}
+/** Dinero de compras apartadas que ya se abonó al banco, en pagos aún sin marcar (ya no está en la cajita). */
+function resPaidPending(cardId, maxYm) {
+  let t = 0;
+  for (const p of state.cardPays) if (p.cardId === cardId && p.date.slice(0, 7) <= maxYm) for (const x of p.parts) if (!isPaid(x.ym, cardId)) t += x.res;
+  return roundM(t);
+}
+
 function monthCalc(ym, excludeId) {
   const prevYm = ymAdd(ym, -1);
   const prevWork = workCalc(prevYm);
@@ -572,7 +593,7 @@ function monthCalc(ym, excludeId) {
   for (const cid of Object.keys(perCard)) {
     const list = perCard[cid];
     const unres = roundM(sum(list, e => e.amount));
-    const applied = Math.min(roundM(num(savedMap[cid])), unres);
+    const applied = Math.min(roundM(num(savedMap[cid]) + payParts(cid, ym).extra), unres);
     manualApplied += applied;
     const factor = unres > 0 ? (unres - applied) / unres : 0;
     for (const e of list) { uncoveredByCat[e.tx.category] = (uncoveredByCat[e.tx.category] || 0) + e.capital * factor; if (e.interest) uncoveredByCat['Intereses de tarjeta'] = (uncoveredByCat['Intereses de tarjeta'] || 0) + e.interest * factor; }
@@ -581,7 +602,8 @@ function monthCalc(ym, excludeId) {
   const committedUncovered = roundM(committedUnreserved - manualApplied);
   // Apartado guardado: cuotas aún no pagadas de compras apartadas (hechas hasta este mes) + dinero guardado aparte en pagos no pagados
   const reservedPending = roundM(
-    sum(allEntries().filter(e => e.tx.id !== excludeId && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, e.card.id)), e => e.amount)
+    sum(state.cards, c => -resPaidPending(c.id, ym))
+    + sum(allEntries().filter(e => e.tx.id !== excludeId && e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, e.card.id)), e => e.amount)
     + sum(state.cards, c => savedPendingFor(c.id)));
   const honorExpected = prevWork.net;                  // lo que me deben pagar en ym por lo trabajado en prevYm
   const honor = prevPaid ? honorExpected : 0;          // solo suma si ya marqué que me pagaron
@@ -595,7 +617,8 @@ function monthCalc(ym, excludeId) {
   const loanIn = roundM(sum(state.loans.filter(l => l.received && inYm(l.date)), l => l.amount));
   boxIn = roundM(boxIn); boxOut = roundM(boxOut); loanPay = roundM(loanPay);
   const disp = roundM(honor + initial + extra + boxOut + loanIn);
-  const spent = roundM(cash + reservedNow + committedUncovered + boxIn + loanPay);
+  const cardPay = roundM(sum(state.cardPays.filter(p => p.affects && inYm(p.date)), p => sum(p.parts, x => x.own)));
+  const spent = roundM(cash + reservedNow + committedUncovered + boxIn + loanPay + cardPay);
   const free = roundM(disp - spent);
   const pct = disp > 0 ? (spent / disp) * 100 : (spent > 0 ? 100 : 0);
   const t = todayStr(), tym = t.slice(0, 7);
@@ -603,7 +626,7 @@ function monthCalc(ym, excludeId) {
   if (ym === tym) daysLeft = dim(ym) - Number(t.slice(8)) + 1;
   else if (ym > tym) daysLeft = dim(ym);
   const daily = daysLeft > 0 && free > 0 ? free / daysLeft : 0;
-  return { ym, boxIn, boxOut, loanIn, loanPay, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
+  return { ym, boxIn, boxOut, loanIn, loanPay, cardPay, prevYm, prevWork, prevPaid, work, honorExpected, honor, honorPending, initial, extra, disp, cash, cashTx, reservedTx, reservedNow, committed, committedUnreserved, committedReserved, committedUncovered, manualApplied, uncoveredByCat, committedPaid, unreservedEntries, reservedPending, entries, spent, free, pct, daysLeft, daily, txs };
 }
 
 function cardMonthInfo(card, ym) {
@@ -615,14 +638,20 @@ function cardMonthInfo(card, ym) {
   const dueDate = `${ym}-${pad(Math.min(dts.dueDay, dim(ym)))}`;
   const daysTo = dayDiff(todayStr(), dueDate);
   // Cupo usado: todas las cuotas sin pagar, incluidas las pendientes de meses anteriores
-  const used = roundM(sum(mine.filter(e => !isPaid(e.ym, card.id)), e => e.capital));
+  const capByYm = {};
+  for (const e of mine) if (!isPaid(e.ym, card.id)) capByYm[e.ym] = (capByYm[e.ym] || 0) + e.capital;
+  // menos lo que ya se abonó a esos pagos
+  const used = roundM(sum(Object.keys(capByYm), k => Math.max(0, capByYm[k] - payParts(card.id, k).total)));
   const manualSaved = roundM(num(state.cardSaved[ym] && state.cardSaved[ym][card.id]));
   const unreservedDue = Math.max(0, roundM(due - reservedDue));
-  const manualApplied = Math.min(manualSaved, unreservedDue);
+  const pp = payParts(card.id, ym), isP = isPaid(ym, card.id);
+  const manualApplied = Math.min(roundM(manualSaved + pp.extra), unreservedDue);
   const coveredDue = roundM(reservedDue + manualApplied);
   const uncoveredDue = Math.max(0, roundM(due - coveredDue));
-  const reservedPending = roundM(sum(mine.filter(e => e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, card.id)), e => e.amount) + savedPendingFor(card.id));
-  return { dts, entries, due, reservedDue, manualSaved, unreservedDue, manualApplied, coveredDue, uncoveredDue, dueDate, daysTo, paid: isPaid(ym, card.id), used, reservedPending };
+  const reservedPending = roundM(sum(mine.filter(e => e.tx.reserveNow === true && e.tx.date.slice(0, 7) <= ym && !isPaid(e.ym, card.id)), e => e.amount) - resPaidPending(card.id, ym) + savedPendingFor(card.id));
+  const abonado = Math.min(pp.total, due), left = isP ? due : roundM(due - abonado);   // lo que falta pagarle al banco
+  const coveredLeft = Math.max(0, roundM(left - uncoveredDue));                        // parte de eso que ya tienes apartada
+  return { abonado, left, coveredLeft, payExtra: pp.extra, payRes: pp.res, dts, entries, due, reservedDue, manualSaved, unreservedDue, manualApplied, coveredDue, uncoveredDue, dueDate, daysTo, paid: isPaid(ym, card.id), used, reservedPending };
 }
 /** Dinero guardado aparte para una tarjeta en pagos aún no marcados como pagados. */
 function savedPendingFor(cardId) {
@@ -638,7 +667,7 @@ const boxBalance = b => roundM(sum(b.moves, m => (m.type === 'in' ? m.amount : -
 /** Próximo mes con pago pendiente de la tarjeta (o el actual). */
 function nextPayYM(card) {
   const t = todayYM();
-  for (let k = 0; k < 13; k++) { const ym = ymAdd(t, k), i = cardMonthInfo(card, ym); if (i.due > 0 && !i.paid) return ym; }
+  for (let k = 0; k < 13; k++) { const ym = ymAdd(t, k), i = cardMonthInfo(card, ym); if (i.left > 0 && !i.paid) return ym; }
   return t;
 }
 /** La cajita de una tarjeta es lo que ya está apartado para ella: compras apartadas + "Ya guardado", en pagos sin pagar. */
@@ -652,7 +681,7 @@ const savedMonths = cardId => Object.keys(state.cardSaved).filter(k => num(state
 /** Cuánto quedaría sin cubrir un pago si se saca 'amount' de lo guardado para él. */
 function uncoveredAfterTake(card, ym, amount) {
   const i = cardMonthInfo(card, ym), saved = Math.max(0, i.manualSaved - amount);
-  return Math.max(0, roundM(i.due - i.reservedDue - Math.min(saved, i.unreservedDue)));
+  return Math.max(0, roundM(i.unreservedDue - Math.min(saved + i.payExtra, i.unreservedDue)));
 }
 /** Saca dinero de lo "Ya guardado" de una tarjeta (del pago más cercano primero) y devuelve de dónde salió. */
 function takeFromCardSaved(cardId, amount) {
@@ -810,10 +839,11 @@ function viewResumen() {
       ${row('−', 'Gastos efectivo/débito', '', fmt(c.cash), 'text-rose-400')}
       ${row('−', 'Apartado tarjetas (compras de este mes)', 'Compras con tarjeta marcadas para apartar', fmt(c.reservedNow), 'text-violet-400')}
       ${row('−', 'Cuotas de tarjeta sin cubrir', c.committed > 0
-        ? `Vencen ${fmt(c.committed)} · ya cubierto: ${fmt(c.committedReserved)} por compras apartadas${c.manualApplied > 0 ? ` + ${fmt(c.manualApplied)} por apartado previo guardado` : ''} (no se restan otra vez)`
+        ? `Vencen ${fmt(c.committed)} · ya cubierto: ${fmt(c.committedReserved)} por compras apartadas${c.manualApplied > 0 ? ` + ${fmt(c.manualApplied)} por lo que guardaste o abonaste` : ''} (no se restan otra vez)`
         : 'No vencen cuotas este mes', fmt(c.committedUncovered), 'text-violet-400')}
       ${c.boxIn ? row('−', 'Guardado en cajitas', 'Salió de tu saldo este mes', fmt(c.boxIn), 'text-sky-400') : ''}
       ${c.loanPay ? row('−', 'Pagos de préstamos', 'Abonos hechos este mes', fmt(c.loanPay), 'text-amber-300') : ''}
+      ${c.cardPay ? row('−', 'Abonos a tarjetas', 'Pagados desde tu saldo este mes', fmt(c.cardPay), 'text-violet-400') : ''}
       ${row('=', '<b>Saldo real libre</b>', '', fmt(c.free), freeCls + ' font-semibold')}
     </div>`);
 
@@ -841,6 +871,7 @@ function viewResumen() {
   for (const [cat, v] of Object.entries(c.uncoveredByCat)) if (v > 0.005) byCat[cat] = (byCat[cat] || 0) + v;
   if (c.boxIn) byCat['Guardado en cajitas'] = c.boxIn;
   if (c.loanPay) byCat['Pagos de préstamos'] = c.loanPay;
+  if (c.cardPay) byCat['Abonos a tarjetas'] = c.cardPay;
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const maxCat = cats.length ? cats[0][1] : 0;
   const catHtml = cats.length ? cats.map(([name, val]) => {
@@ -862,7 +893,7 @@ function viewResumen() {
       const info = cardMonthInfo(card, ui.ym);
       return `<button data-act="tab" data-tab="tarjetas" class="press flex w-full items-center justify-between gap-3 py-2 text-left">
         <span class="flex min-w-0 items-center gap-2.5"><span class="h-6 w-1.5 shrink-0 rounded-full" style="background:${card.color}"></span><span class="truncate text-sm text-zinc-200">${esc(card.name)}</span></span>
-        <span class="flex shrink-0 items-center gap-2"><span class="num text-sm font-medium text-zinc-100">${fmt(info.due)}</span>${dueBadge(info)}</span>
+        <span class="flex shrink-0 items-center gap-2"><span class="num text-sm font-medium text-zinc-100">${fmt(info.left)}</span>${dueBadge(info)}</span>
       </button>`;
     }).join('');
     cardsHtml = section(sectionTitle('Pagos de tarjetas este mes') + `<div class="divide-y divide-zinc-800/70">${items}</div>`);
@@ -890,6 +921,7 @@ function dueBadge(info) {
   const base = 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap';
   if (info.due <= 0) return `<span class="${base} bg-zinc-800 text-zinc-400">Sin pago</span>`;
   if (info.paid) return `<span class="${base} bg-emerald-500/15 text-emerald-300"><i data-lucide="circle-check"></i>Pagada</span>`;
+  if (info.left <= 0) return `<span class="${base} bg-emerald-500/15 text-emerald-300"><i data-lucide="circle-check"></i>Abonado todo</span>`;
   if (info.daysTo < 0) return `<span class="${base} bg-rose-500/15 text-rose-300"><i data-lucide="triangle-alert"></i>Vencida hace ${-info.daysTo} d</span>`;
   if (info.daysTo === 0) return `<span class="${base} bg-rose-500/15 text-rose-300"><i data-lucide="alarm-clock"></i>Vence hoy</span>`;
   if (info.daysTo <= 5) return `<span class="${base} bg-amber-500/15 text-amber-300"><i data-lucide="clock"></i>Faltan ${info.daysTo} d</span>`;
@@ -995,9 +1027,9 @@ function viewTarjetas() {
   }
   const infos = state.cards.map(c => ({ card: c, info: cardMonthInfo(c, ui.ym) }));
   const total = sum(infos, x => x.info.due);
-  const paid = sum(infos.filter(x => x.info.paid), x => x.info.due);
+  const paid = sum(infos, x => x.info.paid ? x.info.due : x.info.abonado);
   const pending = total - paid;
-  const reservedThis = sum(infos, x => x.info.coveredDue);
+  const reservedThis = sum(infos, x => x.info.coveredLeft);
   const uncoveredThis = sum(infos, x => x.info.uncoveredDue);
   const reservedAll = sum(infos, x => x.info.reservedPending);
 
@@ -1021,6 +1053,9 @@ function viewTarjetas() {
   const cards = infos.map(({ card, info }) => {
     const usedPct = card.limit > 0 ? clamp(info.used / card.limit * 100, 0, 100) : 0;
     const open = !!ui.openCards[card.id];
+    const nextYm = nextPayYM(card), nextInfo = info.due > 0 ? null : cardMonthInfo(card, nextYm);
+    const nextTxt = nextInfo && nextYm > ui.ym && nextInfo.left > 0 ? `<button data-act="goMonth" data-ym="${nextYm}" class="press mt-0.5 text-left text-[11px] text-violet-300">Tus compras se pagan en ${monthLabel(nextYm)}: <b class="num">${fmt(nextInfo.left)}</b> ›</button>` : '';
+    const abonos = state.cardPays.filter(p => p.cardId === card.id).sort((a, b) => b.date.localeCompare(a.date));
     const urg = info.due > 0 && !info.paid ? clamp(1 - info.daysTo / 30, 0, 1) * 100 : (info.paid ? 100 : 0);
     const urgColor = info.paid ? '#10b981' : info.daysTo < 0 || info.daysTo === 0 ? '#f43f5e' : info.daysTo <= 5 ? '#f59e0b' : '#8b5cf6';
     const details = info.entries.length ? info.entries
@@ -1057,8 +1092,9 @@ function viewTarjetas() {
         <div class="flex items-center justify-between gap-3">
           <div>
             <div class="text-[11px] text-zinc-500">A pagar en ${monthLabel(ui.ym, true)} · límite ${fmtDate(info.dueDate)}</div>
-            <div class="num text-xl font-bold ${info.paid ? 'text-emerald-400 line-through decoration-emerald-400/40' : 'text-zinc-50'}">${fmt(info.due)}</div>
-
+            <div class="num text-xl font-bold ${info.paid ? 'text-emerald-400 line-through decoration-emerald-400/40' : 'text-zinc-50'}">${fmt(info.left)}</div>
+            ${info.abonado > 0 && !info.paid ? `<div class="text-[11px] text-emerald-300/90">Total ${fmt(info.due)} · ya abonaste ${fmt(info.abonado)}</div>` : ''}
+            ${nextTxt}
           </div>
           <div class="flex flex-col items-end gap-1.5">
             <button data-act="togglePaid" data-id="${card.id}" class="switch ${info.paid ? 'on' : ''}" role="switch" aria-checked="${info.paid}" aria-label="Marcar como pagada" ${info.due <= 0 && !info.paid ? 'disabled style="opacity:.35"' : ''}></button>
@@ -1066,15 +1102,17 @@ function viewTarjetas() {
           </div>
         </div>
         ${info.due > 0 || info.manualSaved > 0 ? `<div class="mt-3 grid grid-cols-3 gap-2 text-center">
-          <div class="rounded-xl bg-zinc-800/50 px-1.5 py-2"><div class="text-[10px] text-zinc-500">Total al banco</div><div class="num text-[13px] font-semibold text-zinc-100">${fmt(info.due)}</div></div>
-          <div class="rounded-xl bg-emerald-500/10 px-1.5 py-2 ring-1 ring-emerald-500/20"><div class="text-[10px] text-emerald-300/80">Respaldado</div><div class="num text-[13px] font-semibold text-emerald-300">${fmt(info.coveredDue)}</div></div>
+          <div class="rounded-xl bg-zinc-800/50 px-1.5 py-2"><div class="text-[10px] text-zinc-500">${info.abonado > 0 && !info.paid ? 'Falta pagar' : 'Total al banco'}</div><div class="num text-[13px] font-semibold text-zinc-100">${fmt(info.left)}</div></div>
+          <div class="rounded-xl bg-emerald-500/10 px-1.5 py-2 ring-1 ring-emerald-500/20"><div class="text-[10px] text-emerald-300/80">Respaldado</div><div class="num text-[13px] font-semibold text-emerald-300">${fmt(info.coveredLeft)}</div></div>
           <div class="rounded-xl px-1.5 py-2 ${info.uncoveredDue > 0 ? 'bg-amber-500/10 ring-1 ring-amber-500/20' : 'bg-zinc-800/50'}"><div class="text-[10px] ${info.uncoveredDue > 0 ? 'text-amber-300/80' : 'text-zinc-500'}">Falta cubrir</div><div class="num text-[13px] font-semibold ${info.uncoveredDue > 0 ? 'text-amber-300' : 'text-zinc-300'}">${fmt(info.uncoveredDue)}</div></div>
         </div>
-        ${info.coveredDue > 0 || info.manualSaved > 0 ? `<div class="mt-1.5 text-[11px] leading-snug text-zinc-500">Respaldado = ${fmt(info.reservedDue)} de compras apartadas${info.manualSaved > 0 ? ` + ${fmt(info.manualApplied)} de apartado previo guardado${info.manualSaved > info.manualApplied ? ` (tienes ${fmt(info.manualSaved)} guardado; ${fmt(info.manualSaved - info.manualApplied)} sobra)` : ''}` : ''}.</div>` : ''}` : ''}
+        ${info.coveredLeft > 0 ? '<div class="mt-1.5 text-[11px] leading-snug text-zinc-500">Respaldado = plata que ya tienes apartada para este pago (compras apartadas + lo guardado por ti).</div>' : ''}` : ''}
         <div class="mt-3 flex items-center gap-2">
           <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800"><div class="bar-fill h-full rounded-full" style="width:0%;background:${urgColor}" data-w="${urg}"></div></div>
           ${dueBadge(info)}
         </div>
+        ${info.used > 0 ? `<button data-act="cardPay" data-id="${card.id}" class="press mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-violet-500/15 py-2.5 text-sm font-semibold text-violet-200 ring-1 ring-violet-500/30"><i data-lucide="hand-coins"></i>Abonar a la tarjeta</button>` : ''}
+        ${abonos.length ? `<button data-act="cardPayList" data-id="${card.id}" class="press mt-2 flex w-full items-center justify-between rounded-xl bg-zinc-800/50 px-3 py-2 text-xs text-zinc-300"><span>${abonos.length} abono${abonos.length === 1 ? '' : 's'} · último ${fmt(abonos[0].amount)} el ${fmtDate(abonos[0].date)}</span><i data-lucide="chevron-right"></i></button>` : ''}
         <button data-act="toggleCardOpen" data-id="${card.id}" class="press mt-3 flex w-full items-center justify-between rounded-xl bg-zinc-800/50 px-3 py-2 text-xs text-zinc-300">
           <span>${info.entries.length} cargo${info.entries.length === 1 ? '' : 's'} en este pago</span>
           <span class="transition-transform" style="transform:rotate(${open ? 180 : 0}deg)"><i data-lucide="chevron-down"></i></span>
@@ -1124,7 +1162,7 @@ function viewBoxes() {
           <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-xl" style="background:${c.color}33;color:${c.color}"><i data-lucide="credit-card"></i></div>
           <div class="min-w-0 flex-1">
             <div class="truncate text-sm font-semibold text-zinc-100">Cajita ${esc(c.name)}</div>
-            <div class="truncate text-[11px] text-zinc-500">${nx.due > 0 && !nx.paid ? `Pago de ${monthLabel(i.next, true)}: ${fmt(nx.due)} · ${nx.uncoveredDue > 0 ? `<span class="text-amber-300">falta ${fmt(nx.uncoveredDue)}</span>` : '<span class="text-emerald-300">cubierto</span>'}` : 'Sin pagos pendientes'}</div>
+            <div class="truncate text-[11px] text-zinc-500">${nx.left > 0 && !nx.paid ? `Pago de ${monthLabel(i.next, true)}: ${fmt(nx.left)} · ${nx.uncoveredDue > 0 ? `<span class="text-amber-300">falta ${fmt(nx.uncoveredDue)}</span>` : '<span class="text-emerald-300">cubierto</span>'}` : 'Sin pagos pendientes'}</div>
           </div>
           <div class="num shrink-0 text-lg font-bold text-zinc-50">${fmt(i.balance)}</div>
         </button>
@@ -1368,9 +1406,9 @@ const labelCls = 'mb-1 block text-xs font-medium text-zinc-400';
 
 /** Explica de dónde sale el saldo de la cajita de una tarjeta y a qué pago va. */
 function cardBoxSplit(c, i, nx) {
-  if (!(i.balance > 0) && !(nx.due > 0 && !nx.paid)) return '';
-  const pend = nx.due > 0 && !nx.paid, forNext = pend ? Math.min(nx.coveredDue, i.balance) : 0, later = roundM(i.balance - forNext);
-  const pct = pend ? clamp(nx.coveredDue / nx.due * 100, 0, 100) : 0;
+  if (!(i.balance > 0) && !(nx.left > 0 && !nx.paid)) return '';
+  const pend = nx.left > 0 && !nx.paid, forNext = pend ? Math.min(nx.coveredLeft, i.balance) : 0, later = roundM(i.balance - forNext);
+  const pct = pend ? clamp(nx.coveredLeft / nx.left * 100, 0, 100) : 0;
   return `${pend ? `<div class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800"><div class="h-full rounded-full" style="width:${pct}%;background:${c.color}"></div></div>
     <div class="mt-1.5 flex justify-between text-[11px]"><span class="text-zinc-400">Cubre <b class="num text-zinc-200">${fmt(forNext)}</b> del pago de ${monthLabel(i.next, true)}</span>${later > 0 ? `<span class="text-zinc-500">+ ${fmt(later)} para pagos siguientes</span>` : ''}</div>` : ''}
     ${i.balance > 0 ? `<div class="mt-1 text-[11px] text-zinc-500">Apartado al comprar ${fmt(i.reserved)} · Guardado por ti ${fmt(i.manual)}</div>` : ''}`;
@@ -1379,7 +1417,7 @@ function cardBoxSplit(c, i, nx) {
 /* ---------------- Formulario de movimiento ---------------- */
 let txf = null;
 function openTxSheet(tx) {
-  const defDate = ui.ym === todayYM() ? todayStr() : `${ui.ym}-01`;
+  const defDate = ui.ym >= todayYM() ? todayStr() : `${ui.ym}-01`;   // viendo un mes futuro, la compra sigue siendo de hoy
   txf = tx
     ? { ...tx, amountStr: amountToInput(tx.amount), isEdit: true }
     : { id: null, type: 'expense', amountStr: '', description: '', category: 'Alimentación', date: defDate, method: 'cash', installments: 1, reserveNow: true, isEdit: false };
@@ -1671,6 +1709,99 @@ function saveCustomDay(el) {
   save(); closeSheet(); render(); toast(`Día ${d}: ${fmt(amount)}`);
 }
 
+/* ---------------- Abonos a tarjetas ---------------- */
+let cpf = null;
+const CP_SRC = [
+  ['box', 'Lo apartado', 'Sale de la cajita de esta tarjeta. No toca tu saldo libre: esa plata ya se había descontado.'],
+  ['saldo', 'Mi saldo', 'Se resta de tu saldo libre del mes de la fecha. A cambio, ya no se restará cuando llegue el pago.'],
+  ['out', 'Por fuera', 'No toca tu saldo libre. Úsalo si ya registraste este pago como gasto o si la plata no estaba en la app.'],
+];
+/** Pagos con saldo pendiente con el banco, del más cercano al más lejano. */
+function owedMonths(card) {
+  const set = new Set(allEntries().filter(e => e.card.id === card.id && !isPaid(e.ym, card.id)).map(e => e.ym));
+  return [...set].sort().filter(ym => cardMonthInfo(card, ym).left > 0);
+}
+/** Reparte un abono: primero el pago elegido y, si sobra, los siguientes. */
+function splitCardPay(card, fromYm, amount, src) {
+  let rem = roundM(amount); const parts = [];
+  for (const ym of owedMonths(card).filter(k => k >= fromYm)) {
+    if (rem <= 0) break;
+    const i = cardMonthInfo(card, ym), take = Math.min(rem, i.left);
+    const boxRoom = i.coveredLeft, ownRoom = roundM(i.left - boxRoom);
+    const own = src === 'box' ? Math.max(0, roundM(take - boxRoom)) : Math.min(take, ownRoom), box = roundM(take - own);
+    const res = Math.min(box, Math.max(0, roundM(i.reservedDue - i.payRes)));
+    parts.push({ ym, res, saved: roundM(box - res), own }); rem = roundM(rem - take);
+  }
+  return { parts, rest: rem };
+}
+function openCardPay(card) {
+  const owed = owedMonths(card);
+  if (!owed.length) { toast('No debes nada en esta tarjeta', 'error'); return; }
+  const next = nextPayYM(card), def = owed.includes(next) ? next : owed[0];
+  cpf = { id: card.id, src: cardMonthInfo(card, def).coveredLeft > 0 ? 'box' : 'saldo' };
+  openSheet(`
+    <label class="${labelCls}" for="cp-amount">¿Cuánto abonaste?</label>
+    <div id="cp-wrap" class="flex items-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 focus-within:border-emerald-500"><span class="text-zinc-500">${esc(state.settings.currency)}</span><input id="cp-amount" data-money inputmode="${dec() ? 'decimal' : 'numeric'}" class="num w-full bg-transparent px-2 py-3 text-lg outline-none" placeholder="0"></div>
+    <button id="cp-all" data-act="cpAll" class="press mt-2 rounded-lg bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300"></button>
+    <div class="mt-4 grid grid-cols-2 gap-3">
+      <div><label class="${labelCls}" for="cp-date">Fecha</label><input id="cp-date" type="date" class="${inputCls}" value="${todayStr()}"></div>
+      <div><label class="${labelCls}" for="cp-for">Para el pago de</label><div class="relative"><select id="cp-for" class="${inputCls} pr-8">${owed.map(ym => `<option value="${ym}" ${ym === def ? 'selected' : ''}>${monthLabel(ym, true)}</option>`).join('')}</select><span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"><i data-lucide="chevron-down"></i></span></div></div>
+    </div>
+    <span class="${labelCls} mt-4">¿De dónde salió la plata?</span>
+    <div id="cp-src" class="flex gap-1 rounded-2xl bg-zinc-800/60 p-1"></div>
+    <p id="cp-help" class="mt-1.5 text-[11px] leading-snug text-zinc-500"></p>
+    <div id="cp-prev" class="mt-3 rounded-xl bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-400 ring-1 ring-zinc-800"></div>
+    <label class="${labelCls} mt-4" for="cp-note">Nota</label><input id="cp-note" maxlength="60" class="${inputCls}" placeholder="Opcional">
+    <button data-act="saveCardPay" class="press mt-5 w-full rounded-2xl bg-violet-500 py-3.5 text-base font-semibold text-white">Registrar abono</button>`,
+    { title: 'Abonar a ' + esc(card.name), onMount: () => {
+      ['cp-amount', 'cp-date'].forEach(k => $('#' + k).addEventListener('input', updCardPay));
+      $('#cp-for').addEventListener('change', updCardPay);
+      paintCardPay(); $('#cp-amount').focus({ preventScroll: true });
+    } });
+}
+function paintCardPay() {
+  $('#cp-src').innerHTML = CP_SRC.map(([v, label]) => `<button data-act="cpSrc" data-v="${v}" class="press flex-1 rounded-xl py-2 text-xs font-semibold ${cpf.src === v ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400'}">${label}</button>`).join('');
+  $('#cp-help').textContent = CP_SRC.find(x => x[0] === cpf.src)[2];
+  updCardPay();
+}
+function updCardPay() {
+  const card = cardById(cpf.id), ym = $('#cp-for').value, i = cardMonthInfo(card, ym), date = $('#cp-date').value;
+  const amt = Math.max(0, roundM(parseAmount($('#cp-amount').value)));
+  $('#cp-all').textContent = `Todo el pago de ${monthLabel(ym, true)} (${fmt(i.left)})`;
+  const { parts, rest } = splitCardPay(card, ym, amt, cpf.src), done = roundM(amt - rest);
+  const box = roundM(sum(parts, x => x.res + x.saved)), own = roundM(sum(parts, x => x.own)), here = parts.filter(x => x.ym === ym);
+  const line = (a, b) => `<div class="flex justify-between gap-3"><span>${a}</span><b class="num text-zinc-200">${b}</b></div>`;
+  $('#cp-prev').innerHTML = line('Debes en total', `${fmt(i.used)}${done ? ' → ' + fmt(Math.max(0, i.used - done)) : ''}`)
+    + line(`Falta pagar en ${monthLabel(ym, true)}`, `${fmt(i.left)}${done ? ' → ' + fmt(roundM(i.left - sum(here, x => x.res + x.saved + x.own))) : ''}`)
+    + (box > 0 ? line('Sale de lo apartado', fmt(box)) : '')
+    + (own > 0 ? line(cpf.src === 'out' ? 'Por fuera (no toca tu saldo)' : `Sale de tu saldo de ${isValidDate(date) ? monthLabel(date.slice(0, 7), true) : 'este mes'}`, fmt(own)) : '')
+    + (cpf.src === 'box' && own > 0 ? `<div class="mt-1 text-amber-300">Lo apartado no alcanza: ${fmt(own)} salen de tu saldo.</div>` : '')
+    + (cpf.src !== 'box' && box > 0 ? `<div class="mt-1 text-amber-300">${fmt(box)} de esta deuda ya los tenías apartados, así que salen de la cajita para no descontarte dos veces.</div>` : '')
+    + (parts.length > 1 ? `<div class="mt-1 text-zinc-500">Lo que sobra de ${monthLabel(ym, true)} se abona a los pagos siguientes.</div>` : '')
+    + (rest > 0 ? `<div class="mt-1 text-rose-300">Te pasas por ${fmt(rest)}: revisa si falta registrar alguna compra.</div>` : '');
+}
+function saveCardPay() {
+  const card = cardById(cpf.id); if (!card) return;
+  const amount = roundM(parseAmount($('#cp-amount').value)), date = $('#cp-date').value;
+  if (!(amount > 0)) { shake($('#cp-wrap')); toast('Ingresa un monto mayor a 0', 'error'); return; }
+  if (!isValidDate(date)) { shake($('#cp-date')); toast('La fecha no es válida', 'error'); return; }
+  const { parts, rest } = splitCardPay(card, $('#cp-for').value, amount, cpf.src);
+  if (rest > 0) { shake($('#cp-wrap')); toast(`Solo debes ${fmt(roundM(amount - rest))}. ¿Falta registrar alguna compra?`, 'error'); return; }
+  parts.forEach(x => { if (x.saved > 0) addCardSaved(card.id, x.ym, -x.saved); });
+  state.cardPays.push({ id: uid(), cardId: card.id, amount, date, note: $('#cp-note').value.trim().slice(0, 60), affects: cpf.src !== 'out', parts });
+  save(); closeSheet(); render(); toast(`Abonaste ${fmt(amount)} a ${card.name}`);
+}
+function openCardPayList(card) {
+  const list = state.cardPays.filter(p => p.cardId === card.id).sort((a, b) => b.date.localeCompare(a.date));
+  openSheet(`<div class="divide-y divide-zinc-800/70">${list.map(p => {
+    const box = roundM(sum(p.parts, x => x.res + x.saved)), own = roundM(sum(p.parts, x => x.own));
+    const from = [box > 0 ? `${fmt(box)} de lo apartado` : '', own > 0 ? `${fmt(own)} ${p.affects ? 'de tu saldo' : 'por fuera'}` : ''].filter(Boolean).join(' + ');
+    return `<div class="flex items-center gap-3 py-3"><div class="min-w-0 flex-1"><div class="num text-sm font-semibold text-zinc-100">${fmt(p.amount)}</div>
+      <div class="text-[11px] text-zinc-500">${fmtDate(p.date, true)} · pago de ${p.parts.map(x => monthLabel(x.ym, true)).join(', ')}${p.note ? ' · ' + esc(p.note) : ''}</div><div class="text-[11px] text-zinc-400">${from}</div></div>
+      <button data-act="delCardPay" data-id="${p.id}" class="press grid h-9 w-9 place-items-center rounded-lg bg-zinc-800 text-rose-400" aria-label="Borrar abono"><i data-lucide="trash-2"></i></button></div>`;
+  }).join('')}</div>`, { title: 'Abonos a ' + esc(card.name) });
+}
+
 /* ---------------- Dinero ya guardado para una tarjeta ---------------- */
 function openCardSavedSheet(card) {
   const ym = ui.ym;
@@ -1755,7 +1886,7 @@ function openMoveSheet(kind, id, type) {
   if (outMonths.length) mf.avail = roundM(num(state.cardSaved[mf.from][id]));
   const name = isCard ? 'cajita ' + card.name : box.name;
   const next = isCard ? nextPayYM(card) : null;
-  const monthOpts = isCard ? Array.from({ length: 7 }, (_, k) => { const ym = ymAdd(todayYM(), k), i = cardMonthInfo(card, ym); return `<option value="${ym}" ${ym === next ? 'selected' : ''}>${monthLabel(ym)}${i.due > 0 ? ` · pago ${fmt(i.due)}${i.paid ? ' (pagado)' : ''}` : ''}</option>`; }).join('') : '';
+  const monthOpts = isCard ? Array.from({ length: 7 }, (_, k) => { const ym = ymAdd(todayYM(), k), i = cardMonthInfo(card, ym); return `<option value="${ym}" ${ym === next ? 'selected' : ''}>${monthLabel(ym)}${i.due > 0 ? ` · pago ${fmt(i.left)}${i.paid ? ' (pagado)' : ''}` : ''}</option>`; }).join('') : '';
   openSheet(`
     <div class="mb-4 flex items-center justify-between gap-3 rounded-2xl bg-zinc-950/60 p-3 ring-1 ring-zinc-800">
       <span class="text-xs text-zinc-400">${type === 'out' ? (isCard ? 'Guardado por ti (lo que puedes sacar)' : 'Disponible en la cajita') : (isCard ? 'Apartado hoy para esta tarjeta' : 'Tienes en la cajita')}</span>
@@ -1787,7 +1918,7 @@ function openMoveSheet(kind, id, type) {
           mf.from = sel.value; mf.avail = roundM(num(state.cardSaved[mf.from] && state.cardSaved[mf.from][id]));
           if (btn) btn.textContent = `Sacar todo (${fmt(mf.avail)})`;
           const amt = Math.min(Math.max(0, roundM(parseAmount(a.value))), mf.avail), i = cardMonthInfo(card, mf.from), after = uncoveredAfterTake(card, mf.from, amt);
-          $('#mv-impact').innerHTML = `Pago de <b class="text-zinc-200">${monthLabel(mf.from)}</b>: ${fmt(i.due)}<br>`
+          $('#mv-impact').innerHTML = `Pago de <b class="text-zinc-200">${monthLabel(mf.from)}</b>: ${fmt(i.left)}<br>`
             + `Te falta cubrir <b class="num text-zinc-200">${fmt(i.uncoveredDue)}</b> → <b class="num ${after > i.uncoveredDue ? 'text-rose-300' : 'text-zinc-200'}">${fmt(after)}</b>`
             + (after > i.uncoveredDue ? `<br><span class="text-rose-300/90">Esos ${fmt(roundM(after - i.uncoveredDue))} se vuelven a restar de tu saldo libre de ${monthLabel(mf.from)}.</span>` : amt > 0 ? '<br><span class="text-zinc-500">Era un sobrante: no cambia lo que debes.</span>' : '');
         };
@@ -1828,6 +1959,8 @@ function openBoxDetail(kind, id) {
       const r = g.get(e.tx.id) || { tx: e.tx, amt: 0, yms: [] }; r.amt += e.amount; r.yms.push(e.ym); g.set(e.tx.id, r);
     }
     resRows = [...g.values()].sort((a, b) => a.yms[0].localeCompare(b.yms[0])).map(r => `<div class="flex justify-between gap-3 py-1 text-xs"><span class="min-w-0 truncate text-zinc-400">${esc(r.tx.description)} · compra ${fmtDate(r.tx.date, true)} → pago de ${monthLabel(r.yms[0], true)}${r.yms.length > 1 ? ` a ${monthLabel(r.yms.at(-1), true)}` : ''}</span><span class="num shrink-0 text-zinc-200">${fmt(roundM(r.amt))}</span></div>`).join('');
+    const rp = resPaidPending(id, todayYM());
+    if (resRows && rp > 0) resRows += `<div class="flex justify-between gap-3 border-t border-zinc-800 py-1 text-xs"><span class="text-zinc-400">Ya abonado al banco</span><span class="num text-violet-300">−${fmt(rp)}</span></div>`;
   }
   const rows = moves.length ? moves.map(m => `<div class="flex items-center gap-3 py-2.5">
       <div class="grid h-9 w-9 shrink-0 place-items-center rounded-xl ${m.type === 'in' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}"><i data-lucide="${m.type === 'in' ? 'arrow-down-to-line' : 'arrow-up-from-line'}"></i></div>
@@ -2173,6 +2306,7 @@ function monthRange() {
   Object.keys(state.months).forEach(k => { set.add(k); const wd = state.months[k].workDays; if (wd && Object.keys(wd).length) set.add(ymAdd(k, 1)); });
   Object.keys(state.cardPaid).forEach(k => set.add(k));
   Object.keys(state.cardSaved).forEach(k => set.add(k));
+  state.cardPays.forEach(p => set.add(p.date.slice(0, 7)));
   const arr = [...set].filter(isValidYM).sort();
   const out = [];
   let cur = arr[0];
@@ -2212,12 +2346,12 @@ function exportExcel() {
         'Disponible del mes': c.disp, 'Gastos efectivo/débito': c.cash, 'Apartado tarjetas': c.reservedNow,
         'Cuotas tarjeta sin apartar': c.committedUnreserved, 'Cuotas ya respaldadas (no restan)': c.committedReserved,
         'Apartado previo aplicado': c.manualApplied, 'Cuotas sin cubrir (restan)': c.committedUncovered,
-        'Sacado de cajitas': c.boxOut, 'Préstamos recibidos': c.loanIn, 'Guardado en cajitas': c.boxIn, 'Pagos de préstamos': c.loanPay,
+        'Sacado de cajitas': c.boxOut, 'Préstamos recibidos': c.loanIn, 'Guardado en cajitas': c.boxIn, 'Pagos de préstamos': c.loanPay, 'Abonos a tarjetas': c.cardPay,
         'Total a pagar tarjetas (banco)': c.committed, 'Saldo real libre': c.free, '% consumido': Math.round(c.pct * 10) / 10,
         'Apartado guardado pendiente': c.reservedPending,
       };
     });
-    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Sacado de cajitas','Préstamos recibidos','Guardado en cajitas','Pagos de préstamos','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
+    addSheet(wb, resumen, 'Resumen por Mes', ['Tarifa diaria','Bruto tarifa base','Bruto días valor distinto','Bruto trabajado','Descuento','Neto trabajado (cobra mes sig.)','Honorarios esperados (mes ant.)','Honorarios cobrados (mes ant.)','Honorarios por cobrar','Saldo inicial manual','Ingresos extra','Disponible del mes','Gastos efectivo/débito','Apartado tarjetas','Cuotas tarjeta sin apartar','Cuotas ya respaldadas (no restan)','Apartado previo aplicado','Cuotas sin cubrir (restan)','Sacado de cajitas','Préstamos recibidos','Guardado en cajitas','Pagos de préstamos','Abonos a tarjetas','Total a pagar tarjetas (banco)','Saldo real libre','Apartado guardado pendiente']);
 
     const movs = state.transactions.slice().sort((a, b) => a.date.localeCompare(b.date)).map(t => {
       const card = t.method !== 'cash' ? cardById(t.method) : null;
@@ -2252,12 +2386,18 @@ function exportExcel() {
       if (i.due <= 0 && i.manualSaved <= 0) return;
       pagos.push({
         'Tarjeta': card.name, 'Mes de pago': monthLabel(ym), 'Clave mes': ym, 'Fecha límite': i.dueDate,
-        'Total a pagar (banco)': i.due, 'Compras apartadas': i.reservedDue, 'Ya guardado aparte': i.manualSaved,
+        'Total a pagar (banco)': i.due, 'Abonado': i.abonado, 'Falta pagar': i.paid ? 0 : i.left, 'Compras apartadas': i.reservedDue, 'Ya guardado aparte': i.manualSaved,
         'Apartado previo aplicado': i.manualApplied, 'Respaldado total': i.coveredDue, 'Falta cubrir del mes': i.uncoveredDue,
         'Estado': i.paid ? 'Pagada' : 'Pendiente',
       });
     }));
-    addSheet(wb, pagos, 'Pagos por Tarjeta', ['Total a pagar (banco)', 'Compras apartadas', 'Ya guardado aparte', 'Apartado previo aplicado', 'Respaldado total', 'Falta cubrir del mes']);
+    addSheet(wb, pagos, 'Pagos por Tarjeta', ['Total a pagar (banco)', 'Abonado', 'Falta pagar', 'Compras apartadas', 'Ya guardado aparte', 'Apartado previo aplicado', 'Respaldado total', 'Falta cubrir del mes']);
+
+    const abonosT = state.cardPays.slice().sort((a, b) => a.date.localeCompare(b.date)).map(m => ({
+      'Tarjeta': (cardById(m.cardId) || {}).name || '', 'Fecha': m.date, 'Abono': m.amount, 'Para el pago de': m.parts.map(x => monthLabel(x.ym)).join(', '),
+      'Desde lo apartado': roundM(sum(m.parts, x => x.res + x.saved)), 'Desde mi saldo': m.affects ? roundM(sum(m.parts, x => x.own)) : 0, 'Por fuera': m.affects ? 0 : roundM(sum(m.parts, x => x.own)), 'Nota': m.note,
+    }));
+    if (abonosT.length) addSheet(wb, abonosT, 'Abonos a tarjetas', ['Abono', 'Desde lo apartado', 'Desde mi saldo', 'Por fuera']);
 
     const dias = [];
     Object.keys(state.months).sort().forEach(ym => {
@@ -3289,6 +3429,19 @@ const actions = {
     if (!(await confirmDialog('Eliminar cajita', `“${esc(b.name)}” desaparecerá de la lista. Su historial se conserva en tus meses y en el Excel.`, 'Eliminar', true))) return;
     b.archived = true; save(); closeSheet(); render(); toast('Cajita eliminada');
   },
+  cardPay(el) { const c = cardById(el.dataset.id); if (c) openCardPay(c); },
+  cardPayList(el) { const c = cardById(el.dataset.id); if (c) openCardPayList(c); },
+  cpSrc(el) { cpf.src = el.dataset.v; paintCardPay(); },
+  cpAll() { const a = $('#cp-amount'); a.value = amountToInput(cardMonthInfo(cardById(cpf.id), $('#cp-for').value).left); updCardPay(); },
+  saveCardPay() { saveCardPay(); },
+  async delCardPay(el) {
+    const p = state.cardPays.find(x => x.id === el.dataset.id); if (!p) return;
+    if (!(await confirmDialog('Borrar abono', `Se borrará el abono de ${fmt(p.amount)} y todo volverá a como estaba antes de registrarlo.`, 'Borrar', true))) return;
+    p.parts.forEach(x => { if (x.saved > 0) addCardSaved(p.cardId, x.ym, x.saved); });
+    state.cardPays = state.cardPays.filter(x => x !== p);
+    save(); closeSheet(); render(); toast('Abono borrado');
+  },
+  goMonth(el) { ui.ym = el.dataset.ym; render(); },
   boxMove(el) { openMoveSheet(el.dataset.kind, el.dataset.id, el.dataset.type === 'out' ? 'out' : 'in'); },
   boxDetail(el) { openBoxDetail(el.dataset.kind, el.dataset.id); },
   mvAll() { const a = $('#mv-amount'); if (a && mf) a.value = amountToInput(mf.avail); },
@@ -3377,6 +3530,7 @@ const actions = {
     Object.keys(state.cardDates).forEach(k => clearCardDates(id, k));
     Object.keys(state.cardSaved).forEach(k => setCardSaved(id, k, 0));
     state.cardBoxMoves = state.cardBoxMoves.filter(m => m.cardId !== id);
+    state.cardPays = state.cardPays.filter(m => m.cardId !== id);
     state.loans.forEach(l => { if (l.source === 'cardBox' && l.cardId === id) { l.source = 'person'; l.lender = 'Cajita ' + cardName; l.cardId = ''; l.payments.forEach(p => delete p.forYm); } });
     if (ui.filterMethod === id) ui.filterMethod = 'all';
     save(); closeSheet(); render(); toast('Tarjeta eliminada');
